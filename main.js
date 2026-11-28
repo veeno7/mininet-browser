@@ -104,6 +104,9 @@ function createWindow() {
     webPreferences: { preload: path.join(__dirname, 'preload.js'), webviewTag: true, contextIsolation: true, nodeIntegration: false }
   });
   Menu.setApplicationMenu(null);
+  // Windows is restarting or shutting down (updates!): write sign-ins and site storage to disk first, so WhatsApp
+  // and other logins survive instead of coming back with a "database error"
+  win.on('session-end', () => { startLog('Windows is ending the session — saving'); try { const s = session.fromPartition(PARTITION); s.flushStorageData(); s.cookies.flushStore().catch(() => {}); } catch {} saveSessionCookies().catch(() => {}); });
   // right-click menu in the browser's own boxes (address bar, settings, AI control): cut / copy / paste
   win.webContents.on('context-menu', (ev, p) => {
     const t = [];
@@ -904,14 +907,19 @@ setInterval(() => { try { session.fromPartition(PARTITION).flushStorageData(); }
 setInterval(saveSessionCookies, 5 * 60 * 1000).unref?.();   // also every 5 minutes, in case the laptop switches off
 
 /* ---------------- start ---------------- */
+function startLog(line) { try { const f = path.join(app.getPath('userData'), 'startup.log'); if (fs.existsSync(f) && fs.statSync(f).size > 200000) fs.renameSync(f, f + '.old'); fs.appendFileSync(f, new Date().toISOString() + ' ' + line + '\n'); } catch {} }
+process.on('uncaughtException', e => startLog('ERROR ' + (e && e.stack || e)));
+process.on('unhandledRejection', e => startLog('ERROR (promise) ' + (e && e.stack || e)));
 app.whenReady().then(async () => {
+  startLog('start v' + app.getVersion() + ' args=' + JSON.stringify(process.argv.slice(1)));
   setupSession();
-  await restoreSessionCookies();
-  ext.init(app.getPath('userData'));
+  { let t; await Promise.race([restoreSessionCookies().catch(e => startLog('ERROR sign-ins ' + e.message)), new Promise(r => { t = setTimeout(() => { startLog('restoring sign-ins took over 20 s — carrying on'); r(); }, 20000); })]); clearTimeout(t); }
+  startLog('sign-ins restored');
+  try { ext.init(app.getPath('userData')); } catch (err) { startLog('ERROR extensions ' + err.message); }
   try { writeBridge(); } catch (err) { console.error('bridge', err); }
   createWindow();
-  initMail();
-  makeCodexShortcut();
+  try { initMail(); } catch (err) { startLog('ERROR mail ' + err.message); }
+  try { makeCodexShortcut(); } catch (err) { startLog('ERROR codex shortcut ' + err.message); }
   if (process.argv.includes('--codex')) { win.once('ready-to-show', () => win.minimize()); setTimeout(() => { if (win && !win.isMinimized()) win.minimize(); }, 2500); openCodexWindow(); }
   agent.init({
     userData: app.getPath('userData'),
@@ -923,6 +931,7 @@ app.whenReady().then(async () => {
     quit: () => { tunnelLog('closing for update/restart'); setTimeout(() => app.quit(), 200); },
     relaySetup: () => relaySetup()
   });
+  startLog('AI control ready on port ' + agent.getConfig().port);
   if (tunnelConf().on) setTimeout(() => { tunnelLog('auto-start ' + tunnelConf().provider); tunnelStart(); }, 3000);   // reopen the connector link if it was on
   // after sleep or when power changes: reconnect the always-on link at once instead of waiting for its next ping
   powerMonitor.on('resume', () => { tunnelLog('woke from sleep'); const p = tunnel.proc; if (p && p.relay) p.relay.kick(); });
