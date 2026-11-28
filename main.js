@@ -1,5 +1,5 @@
 // MiniNet Browser — main process
-const { app, BrowserWindow, session, ipcMain, Menu, shell, clipboard, dialog, safeStorage, webContents } = require('electron');
+const { app, BrowserWindow, session, ipcMain, Menu, shell, clipboard, dialog, safeStorage, webContents, powerMonitor, powerSaveBlocker } = require('electron');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
@@ -311,8 +311,107 @@ function setNgrokKey(v) {
   if (v) fs.writeFileSync(ngrokKeyFile(), safeStorage.isEncryptionAvailable() ? safeStorage.encryptString(v) : Buffer.from(v));
   else { try { fs.unlinkSync(ngrokKeyFile()); } catch {} }
 }
-function tunnelState() { const c = tunnelConf(); return { status: tunnel.status, url: tunnel.url, error: tunnel.error, progress: tunnel.progress, provider: c.provider, domain: c.domain, hasNgrokKey: !!getNgrokKey() }; }
-function tunnelEmit() { agent.setPublicUrl(tunnel.status === 'on' ? tunnel.url : null); win && !win.isDestroyed() && win.webContents.send('tunnel', tunnelState()); }
+function tunnelState() { const c = tunnelConf(); return { status: tunnel.status, url: tunnel.url, error: tunnel.error, progress: tunnel.progress, provider: c.provider, domain: c.domain, hasNgrokKey: !!getNgrokKey(), relayUrl: c.relayUrl || null, hasRelay: !!(c.relayUrl && getRelayKey()), awake: awake.id != null, startsWithWindows: loginItem() }; }
+function tunnelEmit() { agent.setPublicUrl(tunnel.status === 'on' ? tunnel.url : null); keepAwake(); win && !win.isDestroyed() && win.webContents.send('tunnel', tunnelState()); }
+
+/* ---------------- Always-on link (the owner's own Cloudflare Worker, see relay/) ----------------
+   The laptop dials out to the Worker and stays connected; AI apps call the Worker's fixed address. While the
+   laptop is asleep or MiniNet is closed the Worker answers for it ("offline right now"), so an AI app never
+   marks the connector as failed and nobody ever has to remove and re-add the link. */
+const { Relay } = require('./relay-client');
+function relayKeyFile() { return path.join(app.getPath('userData'), 'relay-key.bin'); }
+function getRelayKey() { try { const b = fs.readFileSync(relayKeyFile()); return safeStorage.isEncryptionAvailable() ? safeStorage.decryptString(b) : b.toString('utf8'); } catch { return null; } }
+function setRelayKey(v) { fs.writeFileSync(relayKeyFile(), safeStorage.isEncryptionAvailable() ? safeStorage.encryptString(v) : Buffer.from(v)); }
+function relayStart(conf) {
+  const key = getRelayKey();
+  if (!conf.relayUrl || !key) throw new Error('Set up the always-on link first (one time, about 3 minutes).');
+  const r = new Relay({ url: conf.relayUrl, key, port: () => agent.getConfig().port, hello: () => agent.relayHello(), log: tunnelLog,
+    onState: (st, err) => {
+      if (!tunnel.proc || tunnel.proc.relay !== r) return;   // stopped or replaced
+      tunnel.url = conf.relayUrl.replace(/\/+$/, '');
+      tunnel.status = st === 'on' ? 'on' : st === 'off' ? 'off' : 'starting';
+      tunnel.error = st === 'on' ? null : err ? 'Reconnecting… (' + err + ')' : null;
+      tunnelEmit();
+    } });
+  tunnel.proc = { relay: r }; tunnel.status = 'starting'; tunnel.url = conf.relayUrl; tunnelEmit();
+  agent.onConfigSaved(() => { const p = tunnel.proc; if (p && p.relay) p.relay.refresh(); });
+  r.start();
+}
+// Keep the laptop from sleeping while the link is on and it is plugged in (on battery it may sleep as usual).
+// Closing the lid still follows Windows' own lid setting.
+const awake = { id: null };
+function keepAwake() {
+  const want = tunnelConf().on && !!tunnel.proc && !powerMonitor.isOnBatteryPower();
+  if (want && awake.id == null) { awake.id = powerSaveBlocker.start('prevent-app-suspension'); tunnelLog('keeping the laptop awake (link on, plugged in)'); }
+  if (!want && awake.id != null) { try { powerSaveBlocker.stop(awake.id); } catch {} awake.id = null; tunnelLog('laptop may sleep again'); }
+}
+function loginItem(on) {
+  if (process.platform !== 'win32' && process.platform !== 'darwin') return false;
+  if (on !== undefined && app.isPackaged) app.setLoginItemSettings({ openAtLogin: !!on, args: ['--from-login'] });
+  try { return app.getLoginItemSettings({ args: ['--from-login'] }).openAtLogin; } catch { return false; }
+}
+// Runs Cloudflare's own tool (wrangler) through npx. The owner approves the login in any browser — even on their phone.
+function wrangler(args, { cwd, input, onOut, timeout = 600000, env = {} } = {}) {
+  return new Promise(ok => {
+    let p, out = '';
+    try { p = spawn('npx', ['--yes', 'wrangler@4', ...args], { cwd, shell: process.platform === 'win32', windowsHide: true, env: { ...process.env, WRANGLER_SEND_METRICS: 'false', NO_COLOR: '1', FORCE_COLOR: '0', ...env } }); }
+    catch (e) { return ok({ code: -1, out: e.message }); }
+    const clean = x => x.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+    const add = d => { out += d; onOut && onOut(clean(out)); };
+    p.stdout.on('data', add); p.stderr.on('data', add);
+    const t = setTimeout(() => { try { p.kill(); } catch {} }, timeout);
+    p.on('error', e => { clearTimeout(t); ok({ code: -1, out: clean(out) + '\n' + e.message }); });
+    p.on('close', code => { clearTimeout(t); ok({ code, out: clean(out) }); });
+    try { if (input != null) p.stdin.write(input); p.stdin.end(); } catch {}
+  });
+}
+const relaySetupState = { busy: false };
+function setupStep(step, extra = {}) { tunnelLog('relay setup: ' + step + (extra.error ? ' — ' + extra.error : '')); win && !win.isDestroyed() && win.webContents.send('relay-setup', { step, ...extra }); }
+async function relaySetup() {
+  if (relaySetupState.busy) return { busy: true };
+  relaySetupState.busy = true;
+  try {
+    const dir = path.join(app.getPath('userData'), 'relay'); fs.mkdirSync(dir, { recursive: true });
+    for (const f of ['worker.js', 'wrangler.toml']) fs.writeFileSync(path.join(dir, f), fs.readFileSync(path.join(__dirname, 'relay', f)));
+    setupStep('tool', { text: 'Getting Cloudflare\'s setup tool (first time takes about a minute)…' });
+    let r = await wrangler(['whoami'], { cwd: dir, timeout: 300000 });
+    if (r.code === -1 || /not recognized|ENOENT|command not found/i.test(r.out)) throw new Error('Node.js is needed for this one-time setup. Install it from nodejs.org, then press Set up again.');
+    if (/not authenticated|not logged in|wrangler login/i.test(r.out)) {
+      setupStep('login', { text: 'Waiting for you to approve in Cloudflare…' });
+      let shown = false;
+      r = await wrangler(['login', '--device', '--browser=false'], { cwd: dir, timeout: 15 * 60000, onOut: o => {
+        const u = (o.match(/please visit:\s*(https:\/\/\S+)/i) || [])[1], c = (o.match(/enter the code:\s*([A-Z0-9][A-Z0-9-]{3,})/i) || [])[1];
+        if (!shown && u && c) { shown = true; const full = u.replace(/[).,]+$/, '') + (u.includes('?') ? '&' : '?') + 'user_code=' + encodeURIComponent(c);
+          setupStep('approve', { url: full, code: c, text: 'Approve MiniNet in Cloudflare: sign in and press Allow. The code is ' + c + '. You can also open the link on your phone.' }); }
+      } });
+      if (r.code !== 0) throw new Error('Cloudflare login did not finish: ' + (r.out.trim().split('\n').slice(-2).join(' ') || 'cancelled'));
+    }
+    setupStep('deploy', { text: 'Putting your always-on link on Cloudflare…' });
+    const env = {};
+    r = await wrangler(['deploy'], { cwd: dir, timeout: 300000 });
+    if (r.code !== 0 && /more than one account/i.test(r.out)) {   // several Cloudflare accounts: use the first one listed
+      const who = await wrangler(['whoami'], { cwd: dir, timeout: 120000 });
+      const id = (who.out.match(/\b[0-9a-f]{32}\b/) || [])[0];
+      if (id) { env.CLOUDFLARE_ACCOUNT_ID = id; r = await wrangler(['deploy'], { cwd: dir, timeout: 300000, env }); }
+    }
+    const url = (r.out.match(/https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/i) || [])[0];
+    if (r.code !== 0 || !url) {
+      if (/workers\.dev subdomain/i.test(r.out)) throw new Error('Your Cloudflare account needs a free workers.dev name first: open dash.cloudflare.com → Workers & Pages, pick a name, then press Set up again.');
+      throw new Error('Cloudflare did not accept the link: ' + r.out.trim().split('\n').slice(-3).join(' '));
+    }
+    const key = getRelayKey() || require('crypto').randomBytes(32).toString('hex');
+    setupStep('secret', { text: 'Locking the link to this laptop…' });
+    r = await wrangler(['secret', 'put', 'RELAY_KEY'], { cwd: dir, input: key + '\n', timeout: 180000, env });
+    if (r.code !== 0) throw new Error('Could not lock the link to this laptop: ' + r.out.trim().split('\n').slice(-2).join(' '));
+    setRelayKey(key);
+    tunnelStop(); tunnelConf({ provider: 'relay', relayUrl: url, on: true });
+    loginItem(true);
+    tunnelStart();
+    setupStep('done', { url, text: 'Done. Your always-on link is ready.' });
+    return { ok: true, url };
+  } catch (e) { setupStep('error', { error: e.message }); return { error: e.message }; }
+  finally { relaySetupState.busy = false; }
+}
 function binPath(name) { return path.join(app.getPath('userData'), 'bin', process.platform === 'win32' ? name + '.exe' : name); }
 async function downloadTo(url, file) {
   tunnel.status = 'downloading'; tunnel.progress = 0; tunnelEmit();
@@ -364,6 +463,7 @@ async function tunnelStart() {
   const port = agent.getConfig().port;
   try {
     let p;
+    if (conf.provider === 'relay') return relayStart(conf);
     if (conf.provider === 'ngrok') {
       const key = getNgrokKey();
       if (!key) throw new Error('Paste your free ngrok authtoken first.');
@@ -415,7 +515,7 @@ async function tunnelStart() {
     setTimeout(() => { if (tunnel.proc === p && !tunnel.url && !tunnel.error) { tunnel.error = 'The link is taking long to start — check your internet connection.'; tunnelEmit(); } }, 30000);
   } catch (e) { tunnel.status = 'off'; tunnel.error = e.message; tunnelLog('start failed: ' + e.message); tunnelEmit(); }
 }
-function tunnelStop() { clearTimeout(tunnel.retryT); tunnel.retryT = null; clearInterval(tunnel.watchT); tunnel.status = 'off'; tunnel.url = null; const p = tunnel.proc; tunnel.proc = null; if (p && p.detached) ngrokKill(); else if (p) p.kill(); tunnelEmit(); }
+function tunnelStop() { clearTimeout(tunnel.retryT); tunnel.retryT = null; clearInterval(tunnel.watchT); tunnel.status = 'off'; tunnel.url = null; const p = tunnel.proc; tunnel.proc = null; if (p && p.relay) p.relay.stop(); else if (p && p.detached) ngrokKill(); else if (p) p.kill(); tunnelEmit(); }
 /* ngrok runs as its own process; MiniNet checks it through ngrok's local status page */
 const NGROK_API_PORT = 4041;
 function ngrokApi() {
@@ -462,9 +562,11 @@ function tunnelWatch() {
 ipcMain.handle('tunnel', async (e, op, opts = {}) => {
   if (op === 'start') { tunnelConf({ on: true }); tunnelStart(); }
   if (op === 'stop') { tunnelConf({ on: false }); tunnelStop(); }
+  if (op === 'relay-setup') { relaySetup(); return { ...tunnelState(), settingUp: true }; }
+  if (op === 'login-item') loginItem(!!opts.on);
   if (op === 'setup') {
     const patch = {};
-    if (opts.provider === 'ngrok' || opts.provider === 'cloudflare') patch.provider = opts.provider;
+    if (opts.provider === 'ngrok' || opts.provider === 'cloudflare' || opts.provider === 'relay') patch.provider = opts.provider;
     if (opts.domain !== undefined) patch.domain = cleanDomain(opts.domain);
     if (opts.ngrokKey !== undefined) { const v = opts.ngrokKey ? String(opts.ngrokKey).trim() : ''; setNgrokKey(v); const s = readSecrets(true); if (v) s.ngrok = v; else delete s.ngrok; writeSecrets(s); }
     const was = tunnelConf(); tunnelConf(patch);
@@ -472,7 +574,7 @@ ipcMain.handle('tunnel', async (e, op, opts = {}) => {
   }
   return tunnelState();
 });
-app.on('before-quit', () => { const p = tunnel.proc; if (p && !p.detached) { tunnel.proc = null; p.kill(); } });   // a detached ngrok link keeps running for the next start
+app.on('before-quit', () => { const p = tunnel.proc; if (p && p.relay) { tunnel.proc = null; p.relay.stop(); } else if (p && !p.detached) { tunnel.proc = null; p.kill(); } });   // a detached ngrok link keeps running for the next start
 
 /* ---------------- IPC: missions ---------------- */
 ipcMain.handle('missions', (e, { op, id }) => {
@@ -818,8 +920,13 @@ app.whenReady().then(async () => {
     accounts: () => accountsStatus(),
     popups: () => popupList(),
     mail,
-    quit: () => { tunnelLog('closing for update/restart'); setTimeout(() => app.quit(), 200); }
+    quit: () => { tunnelLog('closing for update/restart'); setTimeout(() => app.quit(), 200); },
+    relaySetup: () => relaySetup()
   });
   if (tunnelConf().on) setTimeout(() => { tunnelLog('auto-start ' + tunnelConf().provider); tunnelStart(); }, 3000);   // reopen the connector link if it was on
+  // after sleep or when power changes: reconnect the always-on link at once instead of waiting for its next ping
+  powerMonitor.on('resume', () => { tunnelLog('woke from sleep'); const p = tunnel.proc; if (p && p.relay) p.relay.kick(); });
+  powerMonitor.on('unlock-screen', () => { const p = tunnel.proc; if (p && p.relay) p.relay.kick(); });
+  powerMonitor.on('on-ac', keepAwake); powerMonitor.on('on-battery', keepAwake);
 });
 app.on('window-all-closed', () => app.quit());

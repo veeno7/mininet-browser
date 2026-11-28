@@ -26,7 +26,9 @@ function loadConfig(userData) {
   loadNames();
   saveConfig();
 }
-function saveConfig() { try { fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2)); } catch {} }
+let onSaved = null, savedT = null;   // the always-on link learns about new/removed AI links right away
+function onConfigSaved(fn) { onSaved = fn; }
+function saveConfig() { try { fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2)); } catch {} if (onSaved) { clearTimeout(savedT); savedT = setTimeout(() => { try { onSaved(); } catch {} }, 150); } }
 function isTrusted(client) { return (cfg.trusted || []).includes(client); }
 function trust(client) { cfg.trusted = [...new Set([...(cfg.trusted || []), client])]; saveConfig(); notify({ type: 'approvals' }); }
 function getConfig() { return { ...cfg, paused, approved: [...new Set([...(cfg.trusted || []), ...approvals.keys()])].map(client => ({ client, always: isTrusted(client), plan: (approvals.get(client) || {}).plan || '', since: (approvals.get(client) || {}).t })), url: `http://127.0.0.1:${cfg.port}`, mcpUrl: `http://127.0.0.1:${cfg.port}/mcp`, running: !!(server && server.listening) }; }
@@ -1184,6 +1186,12 @@ async function onRequest(req, res) {
     if (!quitFn) return send(res, 500, { error: 'not available' });
     quitFn(); return send(res, 200, { ok: true, closing: true });
   }
+  // one-time setup of the always-on Cloudflare link (same as pressing Set up in AI control) — this computer only
+  if (url.pathname === '/api/relay-setup' && req.method === 'POST') {
+    if (who.id !== 'main' || req.headers['x-forwarded-for'] || req.headers['ngrok-trace-id'] || tm) return send(res, 403, { error: 'Only allowed from this computer' });
+    if (!relaySetupFn) return send(res, 500, { error: 'not available' });
+    try { return send(res, 200, await relaySetupFn()); } catch (e) { return send(res, 500, { error: e.message }); }
+  }
   send(res, 404, { error: 'Not found' });
 }
 
@@ -1197,7 +1205,7 @@ function stop() { if (server) { server.close(); server = null; } }
 function restart() { stop(); start(); }
 
 let accountsFn = null, popupsFn = () => [];
-let quitFn = null, mailMod = null;
+let quitFn = null, mailMod = null, relaySetupFn = null;
 // "which Gmail": an email, a number, or nothing (= every signed-in account)
 async function googleAccounts() { try { return accountsFn ? (await accountsFn()).google : []; } catch { return []; } }
 function googleListHas(list, which) { return /^\d+$/.test(String(which)) || list.some(x => x.email.toLowerCase() === String(which).toLowerCase().trim()); }
@@ -1211,8 +1219,8 @@ async function googleIndexes(which) {
   if (!g) throw new Error(`The Google account ${which} is not signed in to MiniNet. Signed in: ${list.map(x => x.email).join(', ') || 'none'}. To read it, the owner can connect it in MiniNet → Accounts → Other Gmails with a Google app password.`);
   return [g.index];
 }
-function init({ userData, shell, onEvent, accounts, popups, quit, mail }) {
-  quitFn = quit || null; mailMod = mail || null;
+function init({ userData, shell, onEvent, accounts, popups, quit, mail, relaySetup }) {
+  quitFn = quit || null; mailMod = mail || null; relaySetupFn = relaySetup || null;
   shellReq = shell; notify = onEvent || notify; accountsFn = accounts || null; if (popups) popupsFn = popups;
   loadConfig(userData);
   missionInit(userData);
@@ -1220,4 +1228,12 @@ function init({ userData, shell, onEvent, accounts, popups, quit, mail }) {
   start();
 }
 
-module.exports = { biz, googleIndexes, googleAccounts, init, listMissions, getMission, deleteMission, missionsDir: () => missionsDir, call, toolList, getConfig, setConfig, setPaused, getLog: () => log.slice(0, 100), INSTRUCTIONS, displayUrl, setPublicUrl, release, agentsSummary, pageDialog };
+// What the always-on Cloudflare link needs to answer for this browser while the laptop is away:
+// fingerprints (never the keys themselves) of every valid link key with its access level, and the tool list each level sees.
+function relayHello() {
+  const h = t => crypto.createHash('sha256').update(String(t)).digest('hex');
+  const auth = [{ h: h(cfg.token), level: 'full' }, ...(cfg.links || []).map(l => ({ h: h(l.token), level: l.level }))];
+  const tools = {}; for (const lv of Object.keys(LEVELS)) tools[lv] = toolList(lv);
+  return { auth, tools, server: { serverInfo: { name: 'mininet-browser', title: 'MiniNet Browser', version: require('./package.json').version }, instructions: INSTRUCTIONS } };
+}
+module.exports = { relayHello, onConfigSaved, biz, googleIndexes, googleAccounts, init, listMissions, getMission, deleteMission, missionsDir: () => missionsDir, call, toolList, getConfig, setConfig, setPaused, getLog: () => log.slice(0, 100), INSTRUCTIONS, displayUrl, setPublicUrl, release, agentsSummary, pageDialog };

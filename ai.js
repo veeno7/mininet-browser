@@ -629,24 +629,30 @@ async function renderAgents(body) {
   $('#agLAdd').onclick = async () => { const name = $('#agLName').value.trim(); if (!name) return toast('Type the app name first'); await window.app.agentConfig({ addLink: { name, level: $('#agLLevel').value } }); showPanel('agents'); };
   body.querySelectorAll('[data-ldel]').forEach(b => b.onclick = async () => { if (!confirm('Remove this link? That AI app will lose access at once.')) return; await window.app.agentConfig({ removeLink: b.dataset.ldel }); showPanel('agents'); });
   body.querySelectorAll('[data-lvl]').forEach(sel => sel.onchange = async () => { await window.app.agentConfig({ linkLevel: { id: sel.dataset.lvl, level: sel.value } }); toast('Access changed'); });
-  body.querySelectorAll('[data-lcopy]').forEach(b => b.onclick = async () => { const l = (c.links || []).find(x => x.id === b.dataset.lcopy); const t = await window.app.tunnel('status'); if (t.status !== 'on' || !t.url) return toast('Turn on the connector link first'); window.app.copy(`${t.url}/t/${l.token}/mcp`); toast(l.name + ' link copied — keep it private'); });
+  body.querySelectorAll('[data-lcopy]').forEach(b => b.onclick = async () => { const l = (c.links || []).find(x => x.id === b.dataset.lcopy); const t = await window.app.tunnel('status'); const base = t.provider === 'relay' && t.relayUrl ? t.relayUrl : t.status === 'on' && t.url; if (!base) return toast('Turn on the connector link first'); window.app.copy(`${base}/t/${l.token}/mcp`); toast(l.name + ' link copied — keep it private'); });
   paintTunnel(await window.app.tunnel('status'), c.token);
   window.app.agentTools().then(t => { const el = $('#agTools'); if (el) el.textContent = t.map(x => x.name).join(' · '); });
   renderAgentLog();
 }
 let tunState = { status: 'off' };
 let tunEditing = false;
+let relSetup = null;   // progress of the one-time always-on link setup
 function paintTunnel(t, token) {
   tunState = t || tunState;
   const box = $('#tunBox'); if (!box) return;
   const tk = token || box.dataset.token || ''; box.dataset.token = tk;
   const t2 = tunState;
-  const ngrok = t2.provider === 'ngrok';
-  const tabs = `<div class="seg" style="display:flex;gap:6px;margin:8px 0">
-      <button class="btn sm ${ngrok ? 'sun' : ''}" data-prov="ngrok">🔒 Permanent link (ngrok · free)</button>
-      <button class="btn sm ${!ngrok ? 'sun' : ''}" data-prov="cloudflare">⚡ Quick link (changes each time)</button></div>`;
+  const ngrok = t2.provider === 'ngrok', relay = t2.provider === 'relay';
+  const tabs = `<div class="seg" style="display:flex;gap:6px;margin:8px 0;flex-wrap:wrap">
+      <button class="btn sm ${relay ? 'sun' : ''}" data-prov="relay">♾️ Always-on link (Cloudflare · free · best)</button>
+      <button class="btn sm ${ngrok ? 'sun' : ''}" data-prov="ngrok">🔒 ngrok link</button>
+      <button class="btn sm ${t2.provider === 'cloudflare' ? 'sun' : ''}" data-prov="cloudflare">⚡ Quick link (changes each time)</button></div>`;
   const wire = () => {
     box.querySelectorAll('[data-prov]').forEach(b => b.onclick = async () => { tunEditing = b.dataset.prov === 'ngrok' && !t2.hasNgrokKey; paintTunnel(await window.app.tunnel('setup', { provider: b.dataset.prov })); });
+    const rs = $('#relSetup'); if (rs) rs.onclick = async () => { relSetup = { step: 'tool', text: 'Starting…' }; paintTunnel(await window.app.tunnel('relay-setup')); };
+    const ro = $('#relOpen'); if (ro) ro.onclick = () => newTab(relSetup.url);
+    const rc = $('#relCopyUrl'); if (rc) rc.onclick = () => { window.app.copy(relSetup.url); toast('Approval link copied — open it on your phone if you like'); };
+    const rw = $('#relWin'); if (rw) rw.onchange = async () => paintTunnel(await window.app.tunnel('login-item', { on: rw.checked }));
     const o = $('#tunOpenNg'); if (o) o.onclick = () => newTab('https://dashboard.ngrok.com/get-started/your-authtoken');
     const d = $('#tunOpenDom'); if (d) d.onclick = () => newTab('https://dashboard.ngrok.com/domains');
     const ps = $('#tunPaste'); if (ps) ps.onclick = async () => { const t = (await window.app.readClipboard() || '').trim(); if (!t) return toast('Nothing copied yet — copy the token on the ngrok page first'); $('#tunKey').value = t; toast('Pasted'); };
@@ -664,6 +670,30 @@ function paintTunnel(t, token) {
     const st = $('#tunStart'); if (st) st.onclick = async () => paintTunnel(await window.app.tunnel('start'));
     const sp = $('#tunStop'); if (sp) sp.onclick = async () => paintTunnel(await window.app.tunnel('stop'));
   };
+  if (relay) {
+    const busy = relSetup && !['done', 'error'].includes(relSetup.step);
+    const steps = relSetup ? `<div class="codebox" style="white-space:normal;word-break:normal;font-family:inherit;font-size:12.5px">${relSetup.step === 'error' ? `<span class="bad">${esc(relSetup.error || 'Setup stopped')}</span>` : esc(relSetup.text || '')}
+        ${relSetup.step === 'approve' ? `<div style="font-size:22px;letter-spacing:3px;margin:6px 0"><b>${esc(relSetup.code)}</b></div>
+          <button class="btn sun sm" id="relOpen">Open Cloudflare approval</button> <button class="btn sm" id="relCopyUrl">Copy link for my phone</button>` : ''}</div>` : '';
+    if (!t2.hasRelay || busy) {
+      box.innerHTML = tabs + `<small>Your link lives on <b>your own free Cloudflare account</b>, so it never goes down. When this laptop is asleep or MiniNet is closed, your AI stays connected and simply hears "MiniNet is offline right now" — and the moment the laptop is back, everything works again. Paste the link into Claude <b>once</b>; no more removing and re-adding.</small>
+        <ol style="margin:8px 0 8px 18px;padding:0;font-size:12.5px;line-height:1.6"><li>Press Set up (needs Node.js, which you have).</li><li>Approve MiniNet in Cloudflare — sign in and press Allow (works from your phone too).</li><li>Copy the link into Claude once.</li></ol>
+        ${steps}${busy ? '' : '<button class="btn sun wide" id="relSetup">Set up the always-on link (about 3 minutes)</button>'}`;
+      return wire();
+    }
+    const base = (t2.relayUrl || '').replace(/\/+$/, ''), mcp = `${base}/t/${tk}/mcp`, api = `${base}/t/${tk}/openapi.json`;
+    const light = t2.status === 'on' ? '🟢 Laptop connected' : t2.status === 'starting' ? '🟡 Connecting…' : '⚪ Turned off';
+    box.innerHTML = tabs + `<div style="margin:4px 0"><b>${light}</b>${t2.error && t2.status !== 'on' ? ` <small class="muted">${esc(t2.error)}</small>` : ''}</div>
+      <div class="codebox">${esc(base)}/t/••••••/mcp</div>
+      <button class="btn sun sm" id="tunCopy">Copy connector link</button> <button class="btn sm" id="tunCopyApi">Copy ChatGPT Actions link</button> ${t2.status === 'off' ? '<button class="btn sm" id="tunStart">Turn on</button>' : '<button class="btn sm" id="tunStop">Turn off</button>'} <button class="btn sm" id="relSetup">Set up again</button>
+      ${steps}
+      <label style="display:flex;gap:6px;align-items:center;justify-content:flex-start;text-align:left;margin:8px 0;font-size:12.5px"><input type="checkbox" id="relWin" ${t2.startsWithWindows ? 'checked' : ''}> Start MiniNet when Windows starts</label>
+      <small><b>Claude.ai:</b> Customize → Connectors → + Add custom connector → name "MiniNet Browser", paste the connector link, choose <b>No sign in</b>. Do it once — this link never changes and never needs reconnecting.<br>
+      ${t2.awake ? '☕ Keeping the laptop awake while the link is on and it is plugged in. (Closing the lid still follows your Windows lid setting.)<br>' : ''}Keep the link private: it is the key to your browser.</small>`;
+    $('#tunCopy').onclick = () => { window.app.copy(mcp); toast('Connector link copied — keep it private'); };
+    $('#tunCopyApi').onclick = () => { window.app.copy(api); toast('ChatGPT Actions link copied'); };
+    return wire();
+  }
   if (ngrok && (tunEditing || !t2.hasNgrokKey) && t2.status !== 'on') {
     box.innerHTML = tabs + `<small>One-time setup, about 1 minute. The link then <b>never changes</b> — paste it into your AI once and it keeps working every time this browser is open.</small>
       <ol style="margin:8px 0 8px 18px;padding:0;font-size:12.5px;line-height:1.6">
@@ -694,7 +724,12 @@ function paintTunnel(t, token) {
     wire();
   }
 }
-window.app.on('tunnel', t => { tunState = t; paintTunnel(t); if (t.status === 'on' && panelOpen !== 'agents') toast('Connector link is ready — open AI control to copy it'); });
+window.app.on('relay-setup', ev => {
+  relSetup = ev; paintTunnel();
+  if (ev.step === 'approve' && ev.url) newTab(ev.url);
+  if (ev.step === 'done') { toast('Always-on link ready — copy it into Claude once'); setTimeout(() => { relSetup = null; paintTunnel(); }, 4000); }
+});
+window.app.on('tunnel', t => { tunState = t; paintTunnel(t); if (t.status === 'on' && t.provider !== 'relay' && panelOpen !== 'agents') toast('Connector link is ready — open AI control to copy it'); });
 
 async function renderAgentLog() {
   const el = $('#agLog'); if (!el) return;

@@ -19,6 +19,7 @@ contextBridge.exposeInMainWorld('app', {
   business: (op, a) => ipcRenderer.invoke('business', op, a),
   codex: (op, a) => ipcRenderer.invoke('codex', op, a),
   mail: (op, a) => ipcRenderer.invoke('mail', op, a),
+  voice: (op, a) => ipcRenderer.invoke('voice', op, a),
   accountSignout: (id) => ipcRenderer.invoke('account-signout', id),
   agentRelease: (key) => ipcRenderer.invoke('agent-release', key),
   pageDialogAnswer: (id, value) => ipcRenderer.send('page-dialog-answer', { id, value }),
