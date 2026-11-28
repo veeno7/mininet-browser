@@ -61,6 +61,8 @@ function startWorker() {
   p.on('close', () => dead(new Error('Windows OCR stopped' + (w.err ? ': ' + w.err.trim().split('\n').slice(-2).join(' ').slice(0, 300) : ''))));
   return w;
 }
+// start the OCR engine ahead of time (an AI connected) so the first read is quick
+function warm() { if (runner || process.platform !== 'win32') return; if (!worker) { worker = startWorker(); worker.ready.catch(() => {}); } clearTimeout(idleT); idleT = setTimeout(stopWorker, 30 * 60000); }
 function stopWorker() { if (worker) { try { worker.p.stdin.end(); worker.p.kill(); } catch {} worker = null; } }
 
 async function ocrPng(png) {
@@ -70,7 +72,7 @@ async function ocrPng(png) {
   const w = worker;
   await Promise.race([w.ready, new Promise((_, fail) => setTimeout(() => fail(new Error('Windows OCR did not start')), 60000))]);
   const img = path.join(w.dir, 'shot-' + Date.now() + '-' + Math.random().toString(36).slice(2) + '.png'); fs.writeFileSync(img, png);
-  clearTimeout(idleT); idleT = setTimeout(stopWorker, 5 * 60000);   // free the memory after 5 quiet minutes
+  clearTimeout(idleT); idleT = setTimeout(stopWorker, 30 * 60000);   // free the memory after 30 quiet minutes
   try {
     return await new Promise((ok, fail) => {
       const t = setTimeout(() => { fail(new Error('OCR took too long')); stopWorker(); }, 45000);
@@ -80,4 +82,4 @@ async function ocrPng(png) {
   } finally { try { fs.unlinkSync(img); } catch {} }
 }
 process.on('exit', stopWorker);
-module.exports = { ocrPng, setRunner, stopWorker, WORKER };
+module.exports = { ocrPng, setRunner, stopWorker, warm, WORKER };

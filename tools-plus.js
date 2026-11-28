@@ -154,7 +154,8 @@ function pageFind(o) {
       for (const p of pos) { const ok = p === 'top' ? cy < 0.34 : p === 'bottom' ? cy > 0.66 : p === 'left' ? cx < 0.34 : p === 'right' ? cx > 0.66 : Math.abs(cx - 0.5) < 0.2 && Math.abs(cy - 0.5) < 0.25; if (ok) { s += 1.5; why.push(p); } else s -= 1; } }
     if (P.inView(e)) s += 0.5; else s -= 0.5;
     if (k !== 'text') s += 0.3;
-    if (s > 0) scored.push({ e, s, k, nm, r, why });
+    const real = why.some(w => w === 'text' || w === 'some words' || w === role);   // position or colour alone is not a match
+    if (s > 0 && (real || (!phrase && !role))) scored.push({ e, s, k, nm, r, why });
   }
   scored.sort((a, b) => b.s - a.s);
   let n = Math.max(o.start - 1, ...P.all('[data-mn-ref]').map(e => +e.getAttribute('data-mn-ref') || 0));
@@ -168,6 +169,8 @@ function pageUnblock() {
   const P = window.__mnP, done = [];
   const CLOSE = /^(close|close dialog|close modal|dismiss|×|✕|✖|x|not now|no thanks|no, thanks|maybe later|skip|later|cancel|got it|ok|okay|reject all|reject|decline|decline all|only necessary|necessary only|essential only|use necessary cookies only|continue without accepting|refuse all|deny)$/i;
   const label = b => (b.getAttribute('aria-label') || b.title || b.innerText || b.value || '').trim().replace(/\s+/g, ' ');
+  // the privacy-friendly answer on a cookie banner, in its many wordings
+  const privacy = t => /^(reject|decline|refuse|deny|disagree)( all| optional| non-essential| additional| unnecessary)?( cookies)?$/i.test(t) || /^(only|use) (strictly )?(necessary|essential|required)( cookies)?( only)?$/i.test(t) || /^(strictly )?(necessary|essential|required)( cookies)? only$/i.test(t) || /^continue without (accepting|agreeing)$/i.test(t) || /^allow (only )?(necessary|essential|required)( cookies)?( only)?$/i.test(t) || /^no,? thank(s| you)$/i.test(t) || /^(i )?(do not|don.t) (accept|agree|allow)$/i.test(t);
   const clickIt = (b, why) => { b.click(); done.push(why + ': "' + label(b).slice(0, 40) + '"'); };
   // only boxes that float over the page (fixed/sticky) or say they are dialogs — cheap even on huge pages
   const floating = [];
@@ -175,10 +178,12 @@ function pageUnblock() {
     const s = getComputedStyle(e); if (s.display === 'none' || s.visibility === 'hidden') continue;
     if (s.position === 'fixed' || s.position === 'sticky' || e.matches('[role=dialog],[role=alertdialog],[aria-modal=true],dialog[open]')) { if (P.vis(e) && !floating.some(f => f.contains(e))) floating.push(e); }
   }
+  // consent pop-ups often live in their own embedded frame: then the whole frame is the banner
+  if (window.top !== window && document.body && P.vis(document.body)) floating.push(document.body);
   // 1) cookie banners: pick the privacy-friendly button
   for (const box of floating) {
     if (!/cookie|consent|privacy|gdpr/i.test((box.innerText || '').slice(0, 600))) continue;
-    const b = [...box.querySelectorAll('button,a,[role=button],input[type=button],input[type=submit]')].find(b => P.vis(b) && /^(reject all|reject|decline|decline all|only necessary|necessary only|essential only|use necessary cookies only|continue without accepting|refuse all|deny|reject non-essential)$/i.test(label(b)));
+    const b = [...box.querySelectorAll('button,a,[role=button],input[type=button],input[type=submit]')].find(b => P.vis(b) && privacy(label(b)));
     if (b) { clickIt(b, 'cookie banner'); break; }
   }
   // 2) dialogs, pop-ups and overlays covering a good part of the screen
@@ -200,7 +205,18 @@ function pageRect(o) { const e = window.__mnP.target(o); if (!e) return null; e.
 function install(TOOLS, h) {
   const { tabWC, pointFor, js, fjs, framesOf, refFrames, text, sleep, waitLoad, displayUrl, pressKey } = h;
   const TAB = { tab: { type: 'integer', description: 'Tab id from list_tabs. Leave out to use your own tab (the active tab, or a tab of your own if another AI is busy there).' } };
-  const runAll = async (wc, fn, arg) => { const out = []; for (const f of framesOf(wc)) { const r = await fjs(f, page(fn, arg)).catch(() => null); if (r) out.push({ f, r }); } return out; };
+  // ask each frame, but never wait long on one: busy ad frames or frozen pages answer nothing
+  // (a frame that did not answer is skipped for 30 s, so loops like wait_for stay quick)
+  const silent = new WeakMap();
+  // frames can vanish while we look at them (ads reloading): treat a vanished frame as an embedded one that has nothing
+  const sub = f => { try { return !!f.parent; } catch { return true; } };
+  const ask = (f, fn, arg, ms) => {
+    try {
+      const isSub = sub(f);
+      if (isSub && Date.now() - (silent.get(f) || 0) < 30000) return Promise.resolve(null);
+      return fjs(f, page(fn, arg), ms || (isSub ? 2500 : 6000)).catch(e => { if (/did not answer/.test(e.message)) silent.set(f, Date.now()); return null; });
+    } catch { return Promise.resolve(null); }
+  };
   const wheel = async (wc, x, y, dir, amount) => {
     const d = Math.round(amount || 400), dx = dir === 'left' ? d : dir === 'right' ? -d : 0, dy = dir === 'up' ? d : dir === 'down' ? -d : 0;
     const n = Math.max(1, Math.round(d / 120));
@@ -226,9 +242,9 @@ function install(TOOLS, h) {
     const map = refFrames.get(wc.id) || new Map(); refFrames.set(wc.id, map);
     let start = Math.max(0, ...map.keys()) + 1; const out = []; let parsed = null;
     for (const f of framesOf(wc)) {
-      const r = await fjs(f, page(pageFind, { q, start, limit })).catch(() => null);
+      const r = await ask(f, pageFind, { q, start, limit }, sub(f) ? 4000 : 8000);
       if (!r) continue; parsed = parsed || r.parsed;
-      for (const m of r.matches) { map.set(m.ref, f); out.push({ ...m, inFrame: !!f.parent }); start = Math.max(start, m.ref + 1); }
+      for (const m of r.matches) { map.set(m.ref, f); out.push({ ...m, inFrame: sub(f) }); start = Math.max(start, m.ref + 1); }
     }
     out.sort((a, b) => b.score - a.score);
     return { parsed, matches: out.slice(0, limit) };
@@ -272,18 +288,18 @@ function install(TOOLS, h) {
         frame = aim.frame || wc.mainFrame;
       }
       const step = async () => {
-        if (a.wheel) { const z = wc.getZoomFactor(); const pt = aim || { x: (await js(wc, 'innerWidth')) * z / 2, y: (await js(wc, 'innerHeight')) * z / 2 }; await wheel(wc, pt.x, pt.y, dir, a.amount); return { moved: true, scroller: 'mouse wheel' }; }
-        let r = await fjs(frame, page(pageScroll, { dir, amount: +a.amount || 0, useTarget: !!aim, smooth: !!a.smooth }));
+        if (a.wheel) { const z = wc.getZoomFactor(); const pt = aim || { x: (await fjs(wc.mainFrame, 'innerWidth', 5000).catch(() => 1000)) * z / 2, y: (await fjs(wc.mainFrame, 'innerHeight', 5000).catch(() => 600)) * z / 2 }; await wheel(wc, pt.x, pt.y, dir, a.amount); return { moved: true, scroller: 'mouse wheel' }; }
+        let r = await fjs(frame, page(pageScroll, { dir, amount: +a.amount || 0, useTarget: !!aim, smooth: !!a.smooth }), 10000);
         if (!r.moved && !r.anyScroller && !['top', 'bottom'].includes(dir)) { const pt = aim || { x: r.cx * wc.getZoomFactor(), y: r.cy * wc.getZoomFactor() }; await wheel(wc, pt.x, pt.y, dir, a.amount); r = { ...r, scroller: 'mouse wheel (nothing scrollable found)', moved: undefined }; }
         return r;
       };
       if (a.until) {
         const max = Math.min(+a.max_steps || 20, 100);
         for (let i = 0; i <= max; i++) {
-          for (const f of framesOf(wc)) { const hit = await fjs(f, page(pageUntil, { needle: a.until })).catch(() => null); if (hit) return text({ found: true, after_steps: i, text: hit.text, url: displayUrl(wc.getURL()) }); }
+          for (const f of framesOf(wc)) { const hit = await ask(f, pageUntil, { needle: a.until }); if (hit) return text({ found: true, after_steps: i, text: hit.text, url: displayUrl(wc.getURL()) }); }
           if (i === max) break;
           const r = await step(); await sleep(250);
-          if (r.moved === false && (r.atEnd || r.atStart)) { await sleep(800); for (const f of framesOf(wc)) { const hit = await fjs(f, page(pageUntil, { needle: a.until })).catch(() => null); if (hit) return text({ found: true, after_steps: i + 1, text: hit.text }); } return text({ found: false, reason: `reached the ${r.atEnd ? 'end' : 'start'} of ${r.scroller} without seeing "${a.until}"`, steps: i + 1 }); }
+          if (r.moved === false && (r.atEnd || r.atStart)) { await sleep(800); for (const f of framesOf(wc)) { const hit = await ask(f, pageUntil, { needle: a.until }); if (hit) return text({ found: true, after_steps: i + 1, text: hit.text }); } return text({ found: false, reason: `reached the ${r.atEnd ? 'end' : 'start'} of ${r.scroller} without seeing "${a.until}"`, steps: i + 1 }); }
         }
         return text({ found: false, reason: `"${a.until}" did not appear after ${max} steps`, steps: max });
       }
@@ -301,7 +317,7 @@ function install(TOOLS, h) {
       const end = Date.now() + Math.min(+a.timeout || 10000, 120000);
       const tgt = (a.ref != null || a.selector) ? { ref: a.ref, selector: a.selector } : null;
       if (!a.text && !tgt && !a.changed && !a.settled && !a.stable) { await sleep(Math.min(+a.ms || 1000, 60000)); return text('waited'); }
-      const probeAll = async o => { const rs = []; for (const f of framesOf(wc)) { const r = await fjs(f, page(pageProbe, o)).catch(() => null); if (r) rs.push(r); } return rs; };
+      const probeAll = async o => (await Promise.all(framesOf(wc).map(f => ask(f, pageProbe, o)))).filter(Boolean);   // all frames at once
       if (a.settled) {
         // settled = the page has been built, nothing new has been fetched for a moment and no loading spinner shows.
         // (Big pages on a slow connection keep pulling in pictures for a long time; that does not count as busy.)
@@ -365,7 +381,7 @@ function install(TOOLS, h) {
       let fails, passes;
       do {
         fails = []; passes = [];
-        const rs = []; for (const f of framesOf(wc)) { const r = await fjs(f, page(pageProbe, { text: a.text, absent: a.absent, ...(tgt || {}) })).catch(() => null); if (r) rs.push(r); }
+        const rs = (await Promise.all(framesOf(wc).map(f => ask(f, pageProbe, { text: a.text, absent: a.absent, ...(tgt || {}) })))).filter(Boolean);
         const url = wc.getURL(), title = wc.getTitle();
         const chk = (ok, what) => (ok ? passes : fails).push(what);
         if (a.text != null) chk(rs.some(r => r.hasText), `text "${a.text}" is on the page`);
@@ -397,7 +413,10 @@ function install(TOOLS, h) {
       pressKey(wc, 'Escape'); await sleep(150); pressKey(wc, 'Escape'); await sleep(250); did.push('pressed Escape');
       for (let round = 0; round < 2; round++) {
         let any = false;
-        for (const f of framesOf(wc)) { const r = await fjs(f, page(pageUnblock)).catch(() => null); if (r && r.done.length) { any = true; did.push(...r.done); } if (r && r.errorPage && !f.parent && !a.reload && !a.back && !a.url) { wc.reload(); await waitLoad(wc); did.push('error page — reloaded'); } }
+        const frames = framesOf(wc); const results = await Promise.all(frames.map(f => ask(f, pageUnblock, {})));
+        let reloadNow = false;
+        results.forEach((r, i) => { if (r && r.done.length) { any = true; did.push(...r.done); } if (r && r.errorPage && !sub(frames[i]) && !a.reload && !a.back && !a.url) reloadNow = true; });
+        if (reloadNow) { wc.reload(); await waitLoad(wc); did.push('error page — reloaded'); }
         if (!any) break; await sleep(500);
       }
       if (a.reload) { wc.reload(); await waitLoad(wc); did.push('reloaded'); }
@@ -413,7 +432,7 @@ function install(TOOLS, h) {
     schema: { find: { type: 'string' }, ref: { type: 'integer' }, selector: { type: 'string' }, ...TAB },
     run: async a => {
       const { wc } = await tabWC(a.tab);
-      const z = wc.getZoomFactor(); const vw = await js(wc, 'innerWidth').catch(() => 0); const cssW = Math.round((vw || 1280) * z);
+      const z = wc.getZoomFactor(); const vw = await fjs(wc.mainFrame, 'innerWidth', 5000).catch(() => 0); const cssW = Math.round((vw || 1280) * z);
       let rect = null;
       if (a.ref != null || a.selector) {
         const frame = a.ref != null ? ((refFrames.get(wc.id) || new Map()).get(+a.ref) || wc.mainFrame) : wc.mainFrame;

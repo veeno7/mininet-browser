@@ -39,6 +39,10 @@ const PAGES = {
     <div id=modal role=dialog aria-modal=true style="position:fixed;top:20%;left:20%;width:60%;height:50%;background:#fff;border:2px solid #000;z-index:10">Sign up for our newsletter! <button onclick="document.getElementById('modal').remove()">Not now</button> <button onclick="window.bought=1">Buy now</button></div></body>`,
   '/form.html': `<!doctype html><title>form page</title><input id=name value="Seyi"><input type=checkbox id=agree checked><div id=status>Order 42 confirmed</div>`,
   '/big.html': `<!doctype html><title>big</title><div id=root></div><script>const R=document.getElementById('root');let h='';for(let i=0;i<4000;i++)h+='<div class=row><span>Row '+i+'</span><div><p>Some text '+i+'</p><a href="#r'+i+'">link '+i+'</a></div></div>';R.innerHTML=h+'<button style="background:#2a2;color:#fff">Pay now</button>';</script>`,
+  '/hang.html': `<!doctype html><title>hang</title><div id=n>0</div><iframe src="http://localhost:8899/busy.html" width=200 height=100></iframe><script>let i=0;setInterval(()=>{document.getElementById('n').textContent=String(++i)},700);</script>`,
+  '/busy.html': `<!doctype html><title>busy</title><p>ad</p><script>setTimeout(()=>{const e=Date.now()+600000;while(Date.now()<e){}},300);</script>`,
+  '/consent.html': `<!doctype html><title>news</title><p>Top story</p><iframe id=cmp src="http://localhost:8899/cmp.html" style="position:fixed;bottom:0;left:0;width:100%;height:220px;border:0"></iframe>`,
+  '/cmp.html': `<!doctype html><body style="margin:0;background:#052962;color:#fff;font:14px sans-serif"><p>It's your choice. We use cookies and similar technologies. Are you happy to accept cookies?</p><button onclick="parent.postMessage('accepted','*');document.body.innerHTML='ok'">Yes, I accept</button> <button onclick="parent.postMessage('rejected','*');document.body.innerHTML='ok'">No, thank you</button> <button>Manage cookies</button></body>`,
   '/canvas.html': `<!doctype html><title>canvas</title><canvas id=c width=600 height=200></canvas><script>const g=document.getElementById('c').getContext('2d');g.font='30px sans-serif';g.fillText('Export video',40,80);</script>`
 };
 const srv = http.createServer((req, res) => { const b = PAGES[req.url.split('?')[0]]; res.writeHead(b ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(b || 'nf'); }).listen(8899, '127.0.0.1');
@@ -101,6 +105,14 @@ app.whenReady().then(async () => {
     r = await call('wait_for', { text: 'Never here', timeout: 800 });
     ok('timeout reported as error', r.err && /Timed out/.test(r.t), r.t);
 
+    await call('navigate', { url: U('/hang.html') }); await sleep(1500);
+    t0 = Date.now(); r = await call('wait_for', { selector: '#n', changed: true, timeout: 4000 });
+    ok(`a frozen embedded frame does not hang wait_for (${Date.now() - t0} ms)`, !r.err && r.data && r.data.changed && Date.now() - t0 < 15000, r.t);
+    t0 = Date.now(); r = await call('assert', { text: 'never-there', timeout: 1000 });
+    ok(`...nor assert (${Date.now() - t0} ms)`, r.err && Date.now() - t0 < 15000, r.t);
+    t0 = Date.now(); r = await call('find', { describe: 'number' });
+    ok(`...nor find (${Date.now() - t0} ms)`, !r.err && Date.now() - t0 < 20000, r.t);
+
     console.log('— find & click by description');
     await call('navigate', { url: U('/find.html') });
     r = await call('find', { describe: 'blue Continue button at the bottom' });
@@ -116,6 +128,8 @@ app.whenReady().then(async () => {
     ok('click an icon by colour + label + position', (await pageJs('return document.title')) === 'deleted', r.t);
     r = await call('find', { describe: '"Help center" link' });
     ok('quoted exact text + kind', r.data && r.data.matches[0].kind === 'link' && r.data.matches[0].text === 'help center', r.t);
+    r = await call('find', { describe: 'search field at the bottom right' });
+    ok('a position word alone does not make a match', r.data && r.data.matches.every(m => m.kind === 'field'), r.t);
     r = await call('find', { describe: 'zebra unicorn spaceship' });
     ok('nothing fits → empty list, no crash', !r.err && r.data && r.data.matches.length === 0, r.t);
 
@@ -161,6 +175,12 @@ app.whenReady().then(async () => {
     ok('recover closes the pop-up and answers the cookie banner with "Reject all"', st === '{"modal":false,"cookie":false,"choice":"reject","bought":false}', st + ' | ' + r.t);
     await call('click', { selector: '#bg' });
     ok('now the page behind can be clicked', (await pageJs('return document.title')) === 'bg-clicked');
+
+    await call('navigate', { url: U('/consent.html') }); await sleep(800);
+    await pageJs(`window.answer = null; addEventListener('message', e => { window.answer = e.data; }); return 1`);
+    r = await call('recover', {});
+    await sleep(300);
+    ok('recover answers a consent pop-up inside its own frame with "No, thank you"', (await pageJs('return window.answer')) === 'rejected', r.t);
 
     console.log('— read_screen (OCR, with a stand-in for Windows OCR)');
     await call('navigate', { url: U('/canvas.html') });

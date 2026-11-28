@@ -117,7 +117,8 @@ function displayUrl(u) {
 /* ---- frames: AI can see and use content inside iframes (MiniNet sites, embedded forms, payment boxes) ---- */
 const refFrames = new Map();   // webContents id -> Map(ref -> frame)
 function framesOf(wc) { try { return wc.mainFrame.framesInSubtree.filter(f => !f.detached); } catch { return [wc.mainFrame]; } }
-function fjs(frame, code) { return frame.executeJavaScript(code, true); }
+// a frame that never answers (busy ad, frozen page) must not hang a tool forever
+function fjs(frame, code, ms = 20000) { let t; return Promise.race([frame.executeJavaScript(code, true), new Promise((_, fail) => { t = setTimeout(() => fail(new Error('the page did not answer in time')), ms); })]).finally(() => clearTimeout(t)); }
 async function frameOffset(frame) {
   let x = 0, y = 0, f = frame;
   while (f.parent) {
@@ -1114,6 +1115,7 @@ async function handleRpc(msg, sessionKey, who = { level: 'full' }) {
   const ok = result => ({ jsonrpc: '2.0', id, result });
   const err = (code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
   if (method === 'initialize') {
+    try { require('./ocr').warm(); } catch {}   // an AI just connected: start Windows OCR now so its first read_screen is quick
     const name = (params.clientInfo && params.clientInfo.name) || 'MCP client';
     const shown = who.name ? outsideName(who.name) : outsideName(prettyClient(name));
     clientNames.set(sessionKey, shown); if (!who.name) clientNames.set('default', shown); saveNames();
