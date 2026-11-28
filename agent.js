@@ -842,6 +842,9 @@ Object.assign(TOOLS, {
 });
 
 Object.assign(TOOLS, biz.TOOLS);
+// stronger hands: scroll/wait/click upgrades, find, assert, recover, read_screen (OCR)
+require('./tools-plus').install(TOOLS, { tabWC, pointFor, js, fjs, framesOf, refFrames, text, sleep, waitLoad, displayUrl, pressKey,
+  shellReq: (...x) => shellReq(...x), ocr: png => require('./ocr').ocrPng(png) });
 function toolList(level = 'full') {
   return Object.entries(TOOLS).filter(([name]) => allowed(level, name)).map(([name, t]) => ({
     name, description: t.description,
@@ -1042,7 +1045,7 @@ async function messageLimit(name, args) {
 const INSTRUCTIONS = `You are controlling MiniNet Browser, the user's own web browser, on their behalf.
 Before acting, call request_permission with a short plain-language plan. Once the owner approves, carry the plan out fully by yourself — sign up, log in, accept or reject cookies, press Continue, fill forms — without asking again. If something comes up that the plan didn't cover, use ask_user.
 For bigger jobs, start with mission_start (goal + success criteria), prove each criterion with mission_verify, and end with mission_finish — the owner sees a verified evidence record.
-Typical loop: snapshot -> click/type using the [ref] numbers or visible text -> snapshot again to check. If a click warns that a popup covered the target, close the popup first.
+Typical loop: snapshot -> click/type using the [ref] numbers or visible text -> snapshot again to check. find turns a plain description ("blue Continue button at the bottom") into refs. After an important step, assert what should now be true; wait_for settled:true waits for loading to finish. If a popup is in the way or you are stuck, call recover. Pages that draw text as pictures (canvas editors, images) can be read with read_screen.
 Addresses ending in .mini (home.mini, chirp.mini, talk.mini, people.mini) are MiniNet Chat — a small local social feed and chat rooms. Everything else is the real web.
 Many AIs can work in this browser at the same time. Each AI gets its own tab: if another AI is busy in the tab you would use, you are given a new one automatically (list_tabs shows who works where). To do several jobs at once yourself, open several tabs and pass each tab id — tool calls on different tabs can run in parallel, so you can act as a team of agents.
 The owner's logins are kept in this browser: call list_accounts to see where they are already signed in, including EVERY Google account (several Gmails can be signed in at once — use the one the owner names; Gmail is /mail/u/<number>/, other Google sites take ?authuser=<email>). When a site offers "Continue with Google" / "Sign in with Google", use it and choose the right Google account. Never type passwords; if a password, a code from their phone or a captcha is needed, use ask_user so the owner does that part, then carry on in that signed-in tab. If a site sends a sign-in or verification code by EMAIL, choose "send code to email", then call get_email_code with that site's tab: it reads the code from the owner's Gmail (with their OK) and you type it in. Only use codes in the site that sent them.
@@ -1089,7 +1092,7 @@ function authed(req, url) {
 }
 // read: look only · browser: use the browser · business: browser + business memory, deals, payments · full: everything
 const LEVELS = { read: 0, browser: 1, business: 2, full: 3 };
-const READ_ONLY = new Set(['list_tabs', 'snapshot', 'read_text', 'screenshot', 'wait_for', 'list_accounts', 'list_downloads', 'list_extensions', 'get_extension', 'check_helpers', 'mission_report', 'request_permission', 'ask_user', 'show_message', 'list_skills', 'wait_for_events']);
+const READ_ONLY = new Set(['list_tabs', 'snapshot', 'read_text', 'screenshot', 'wait_for', 'find', 'assert', 'read_screen', 'list_accounts', 'list_downloads', 'list_extensions', 'get_extension', 'check_helpers', 'mission_report', 'request_permission', 'ask_user', 'show_message', 'list_skills', 'wait_for_events']);
 function toolLevel(name) { const t = TOOLS[name]; if (t && t.level) return t.level; return READ_ONLY.has(name) ? 'read' : 'browser'; }
 function allowed(level, name) { return LEVELS[level || 'full'] >= LEVELS[toolLevel(name)]; }
 function send(res, code, body, extra = {}) {
