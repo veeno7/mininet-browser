@@ -1,8 +1,13 @@
 // MiniNet Browser — main process
-const { app, BrowserWindow, session, ipcMain, Menu, shell, clipboard, dialog, safeStorage, webContents, powerMonitor, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, session, ipcMain, Menu, shell, clipboard, dialog, safeStorage, webContents, powerMonitor, powerSaveBlocker, Tray } = require('electron');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+// catch and log anything that goes wrong from the very first line (even while loading the rest of MiniNet)
+process.on('uncaughtException', e => startLog('ERROR ' + (e && e.stack || e)));
+process.on('unhandledRejection', e => startLog('ERROR (promise) ' + (e && e.stack || e)));
+const FROM_LOGIN = process.argv.includes('--from-login');
+startLog('launch' + (FROM_LOGIN ? ' (Windows sign-in)' : '') + ' pid ' + process.pid);
 const agent = require('./agent');
 const ext = require('./extensions');
 
@@ -23,10 +28,16 @@ function isAd(url) {
   catch { return false; }
 }
 
-if (!app.requestSingleInstanceLock()) { app.quit(); }
+// every start and stop is written to startup.log, so a start that silently fails (e.g. at Windows sign-in) can be traced
+if (!app.requestSingleInstanceLock()) { startLog('MiniNet is already running — this copy closes and shows that one'); app.quit(); }
+app.on('will-quit', () => startLog('quitting'));
+app.on('child-process-gone', (e, d) => { if (d.reason !== 'clean-exit') startLog('helper process stopped: ' + d.type + ' ' + d.reason + (d.exitCode ? ' ' + d.exitCode : '')); });
+app.on('render-process-gone', (e, wc, d) => { let u = ''; try { u = new URL(wc.getURL()).hostname; } catch {} startLog('page stopped: ' + d.reason + ' ' + u); });
 app.on('second-instance', (e, argv) => {
   if (argv.includes('--codex')) { openCodexWindow(); return; }   // the "MiniNet Codex" desktop icon
   if (!win) return;
+  if (argv.includes('--from-login')) return;   // Windows sign-in while MiniNet already runs: nothing to show
+  if (!win.isVisible()) win.show();
   if (win.isMinimized()) win.restore();
   win.focus();
   const url = argv.find(a => /^https?:\/\//.test(a));
@@ -94,6 +105,27 @@ function setupSession() {
 
 // windows must fit the screen (laptops with display scaling have a small work area, e.g. 1536×824)
 function fitSize(w, h) { const wa = require('electron').screen.getPrimaryDisplay().workAreaSize; return { width: Math.min(w, wa.width - 20), height: Math.min(h, wa.height - 20) }; }
+let tray = null, quitting = false, toldTray = false;
+app.on('before-quit', () => { quitting = true; });
+function showWin() { if (!win) return; if (!win.isVisible()) win.show(); if (win.isMinimized()) win.restore(); win.focus(); }
+function makeTray() {
+  if (tray) return tray;
+  try {
+    const { nativeImage } = require('electron');
+    let img = nativeImage.createFromPath(path.join(__dirname, 'icon.ico'));
+    if (img.isEmpty()) img = nativeImage.createFromPath(path.join(__dirname, 'icon.png'));
+    if (img.isEmpty()) throw new Error('no icon image');
+    tray = new Tray(img);
+    tray.setToolTip('MiniNet Browser — running (WhatsApp and the AI link stay connected)');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: 'Open MiniNet', click: showWin },
+      { type: 'separator' },
+      { label: 'Quit MiniNet (WhatsApp and the AI link stop)', click: () => { quitting = true; app.quit(); } }
+    ]));
+    tray.on('click', showWin);
+  } catch (e) { startLog('tray icon failed: ' + e.message); }
+  return tray;
+}
 function createWindow() {
   const sz = fitSize(1300, 840);
   win = new BrowserWindow({
@@ -106,7 +138,17 @@ function createWindow() {
   Menu.setApplicationMenu(null);
   // Windows is restarting or shutting down (updates!): write sign-ins and site storage to disk first, so WhatsApp
   // and other logins survive instead of coming back with a "database error"
-  win.on('session-end', () => { startLog('Windows is ending the session — saving'); try { const s = session.fromPartition(PARTITION); s.flushStorageData(); s.cookies.flushStore().catch(() => {}); } catch {} saveSessionCookies().catch(() => {}); });
+  // the X button keeps MiniNet running by the clock, so WhatsApp and the AI link stay connected; Quit is in the tray menu
+  win.on('close', e => {
+    if (quitting) return;
+    e.preventDefault();
+    if (!makeTray()) { win.minimize(); startLog('window closed — no tray icon, so minimised instead'); return; }   // never hide it with no way back
+    win.hide();
+    startLog('window closed — still running by the clock');
+    if (!toldTray) { toldTray = true; try { tray.displayBalloon({ title: 'MiniNet is still running', content: 'WhatsApp and your AI link stay connected. To close it fully, right-click the MiniNet icon by the clock → Quit.', iconType: 'info' }); } catch {} }
+  });
+  if (FROM_LOGIN) win.once('ready-to-show', () => win.minimize());   // started by Windows: wait quietly in the taskbar
+  win.on('session-end', () => { quitting = true; startLog('Windows is ending the session — saving'); try { const s = session.fromPartition(PARTITION); s.flushStorageData(); s.cookies.flushStore().catch(() => {}); } catch {} saveSessionCookies().catch(() => {}); });
   // right-click menu in the browser's own boxes (address bar, settings, AI control): cut / copy / paste
   win.webContents.on('context-menu', (ev, p) => {
     const t = [];
@@ -149,6 +191,11 @@ function injectExtensions(wc) {
 }
 app.on('web-contents-created', (e, wc) => {
   if (wc.getType() !== 'webview') return;
+  // WhatsApp stays fully awake even when its tab is in the background or MiniNet is minimised, so messages keep
+  // arriving and it opens straight away instead of "Loading your chats" every time
+  const keepAwake = url => { try { wc.setBackgroundThrottling(!/^https:\/\/web\.whatsapp\.com\//i.test(url || '')); } catch {} };
+  wc.on('did-navigate', (ev, url) => keepAwake(url));
+  wc.on('dom-ready', () => keepAwake(wc.getURL()));
 
   wc.on('dom-ready', () => injectExtensions(wc));
   wc.on('did-navigate-in-page', (ev, url, isMain) => { if (isMain && /mininet\/MiniNet\.html/.test(url)) injectExtensions(wc); });
@@ -907,9 +954,7 @@ setInterval(() => { try { session.fromPartition(PARTITION).flushStorageData(); }
 setInterval(saveSessionCookies, 5 * 60 * 1000).unref?.();   // also every 5 minutes, in case the laptop switches off
 
 /* ---------------- start ---------------- */
-function startLog(line) { try { const f = path.join(app.getPath('userData'), 'startup.log'); if (fs.existsSync(f) && fs.statSync(f).size > 200000) fs.renameSync(f, f + '.old'); fs.appendFileSync(f, new Date().toISOString() + ' ' + line + '\n'); } catch {} }
-process.on('uncaughtException', e => startLog('ERROR ' + (e && e.stack || e)));
-process.on('unhandledRejection', e => startLog('ERROR (promise) ' + (e && e.stack || e)));
+function startLog(line) { try { let dir; try { dir = app.getPath('userData'); } catch { dir = path.join(process.env.APPDATA || os.homedir(), 'MiniNet Browser'); } const f = path.join(dir, 'startup.log'); if (fs.existsSync(f) && fs.statSync(f).size > 200000) fs.renameSync(f, f + '.old'); fs.appendFileSync(f, new Date().toISOString() + ' ' + line + '\n'); } catch {} }
 app.whenReady().then(async () => {
   startLog('start v' + app.getVersion() + ' args=' + JSON.stringify(process.argv.slice(1)));
   setupSession();
@@ -918,6 +963,7 @@ app.whenReady().then(async () => {
   try { ext.init(app.getPath('userData')); } catch (err) { startLog('ERROR extensions ' + err.message); }
   try { writeBridge(); } catch (err) { console.error('bridge', err); }
   createWindow();
+  makeTray();
   try { initMail(); } catch (err) { startLog('ERROR mail ' + err.message); }
   try { makeCodexShortcut(); } catch (err) { startLog('ERROR codex shortcut ' + err.message); }
   if (process.argv.includes('--codex')) { win.once('ready-to-show', () => win.minimize()); setTimeout(() => { if (win && !win.isMinimized()) win.minimize(); }, 2500); openCodexWindow(); }
