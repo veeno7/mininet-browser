@@ -268,9 +268,11 @@ async function openGoogleSignIn(fromUrl, fromWc) {
   if (gsignWin && !gsignWin.isDestroyed()) { gsignWin.show(); gsignWin.focus(); return; }
   const main = session.fromPartition(PARTITION), clean = session.fromPartition(GSIGN_PART);
   await clean.clearStorageData().catch(() => {});
-  // the same identity real Chrome on this computer shows (Chrome only gives its main version number nowadays)
+  // Electron's own, honest identity. Google rejects an Electron app that claims to be plain Chrome (its other signals
+  // don't match), but accepts one that says it is Electron (measured by other Electron browsers in 2026). Only this
+  // window says so: MiniNet's tabs keep the plain Chrome identity that WhatsApp Web and banks need.
   const plat = process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64' : process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'X11; Linux x86_64';
-  clean.setUserAgent(`Mozilla/5.0 (${plat}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome.split('.')[0]}.0.0.0 Safari/537.36`);
+  clean.setUserAgent(`Mozilla/5.0 (${plat}) AppleWebKit/537.36 (KHTML, like Gecko) MiniNetBrowser/${app.getVersion()} Chrome/${process.versions.chrome} Electron/${process.versions.electron} Safari/537.36`);
   const nIn = await copyGoogleCookies(main, clean);
   startLog('Google sign-in window opened (' + nIn + ' Google cookies copied in)');
   const parent = win && !win.isDestroyed() && win.isVisible() ? win : undefined;
