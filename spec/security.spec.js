@@ -10,6 +10,7 @@ for (const d of [PROF, DL, PRIV]) fs.mkdirSync(d, { recursive: true });
 const SECRET = 'TOP-SECRET-' + Math.random().toString(36).slice(2);
 fs.writeFileSync(path.join(PRIV, 'secret.txt'), SECRET);
 fs.writeFileSync(path.join(DL, 'allowed.txt'), 'downloads-file-ok');
+process.env.MININET_DATA = PROF;   // Windows: MiniNet's own data folder setting, so tests never touch real data
 app.setPath('userData', PROF); app.setPath('downloads', DL);
 require('../main.js'); const agent = require('../agent'); const ext = require('../extensions');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
