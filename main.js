@@ -1,5 +1,5 @@
 // MiniNet Browser — main process
-const { app, BrowserWindow, session, ipcMain, Menu, shell, clipboard, dialog, safeStorage, webContents, powerMonitor, powerSaveBlocker, Tray } = require('electron');
+const { app, BrowserWindow, session, ipcMain, Menu, shell, clipboard, dialog, safeStorage, webContents, powerMonitor, powerSaveBlocker, Tray, net } = require('electron');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
@@ -113,6 +113,56 @@ ipcMain.on('agent-res', (e, { id, ok, result, error }) => {
   ok ? p.resolve(result) : p.reject(new Error(error || 'failed'));
 });
 
+/* ---------------- downloads: never overwrite a file, ask before running a program ---------------- */
+const reservedDownloads = new Set();
+function uniqueDownloadPath(name) {
+  const dir = app.getPath('downloads');
+  const safe = path.basename(String(name || 'download')).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_') || 'download';
+  const ext = path.extname(safe), stem = safe.slice(0, safe.length - ext.length);
+  let p = path.join(dir, safe);
+  for (let n = 1; fs.existsSync(p) || reservedDownloads.has(p); n++) p = path.join(dir, `${stem} (${n})${ext}`);
+  reservedDownloads.add(p);
+  return p;
+}
+const RUNNABLE = /\.(exe|msi|msix|appx|bat|cmd|com|scr|pif|cpl|msc|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|lnk|url|reg|jar|iso|img|vhdx?|app|pkg|dmg|command|tool|workflow|sh|bash|zsh|run|appimage|deb|rpm)$/i;
+function inDownloads(p) {
+  try { const d = fs.realpathSync(app.getPath('downloads')); const r = fs.realpathSync(String(p)); return r === d || r.startsWith(d + path.sep); } catch { return false; }
+}
+
+/* ---------------- site permissions (camera, microphone, location, notifications, clipboard) ---------------- */
+const PERM_NAMES = { camera: 'your camera', microphone: 'your microphone', location: 'your location', notifications: 'to show notifications', clipboard: 'to read what you copied (clipboard)' };
+function permKinds(perm, mediaTypes) {
+  if (perm === 'media') { const m = mediaTypes && mediaTypes.length ? mediaTypes : ['video', 'audio']; return [...new Set(m.map(t => t === 'video' ? 'camera' : t === 'audio' ? 'microphone' : null).filter(Boolean))]; }
+  return { geolocation: ['location'], notifications: ['notifications'], 'clipboard-read': ['clipboard'] }[perm] || [];
+}
+function permOrigin(u) {
+  const s = String(u || '');
+  if (s.startsWith(require('url').pathToFileURL(__dirname).href + '/')) return 'mininet';
+  try { const o = new URL(s).origin; return o && o !== 'null' ? o : 'unknown'; } catch { return 'unknown'; }
+}
+function sitePermsFile() { return path.join(app.getPath('userData'), 'site-permissions.json'); }
+let sitePermsCache = null;
+function sitePerms() { if (!sitePermsCache) { try { sitePermsCache = JSON.parse(fs.readFileSync(sitePermsFile(), 'utf8')); } catch { sitePermsCache = {}; } } return sitePermsCache; }
+function saveSitePerms(p) { sitePermsCache = p; try { fs.writeFileSync(sitePermsFile(), JSON.stringify(p, null, 1)); } catch {} }
+const permAsks = new Map();   // one card per site + permission, even if the page asks many times
+function askPermission(origin, kinds) {
+  const key = origin + '|' + kinds.join(',');
+  if (permAsks.has(key)) return permAsks.get(key);
+  const host = (() => { try { return new URL(origin).host; } catch { return origin; } })();
+  const p = shellReq('permission', { host, origin, what: kinds.map(k => PERM_NAMES[k] || k) }, 2 * 60 * 1000)
+    .then(r => { const allow = !!(r && r.allow); if (r && r.remember !== false) { const s = { ...sitePerms() }; for (const k of kinds) s[origin + '|' + k] = allow ? 'allow' : 'block'; saveSitePerms(s); } return allow; })
+    .catch(() => false)
+    .finally(() => permAsks.delete(key));
+  permAsks.set(key, p);
+  return p;
+}
+ipcMain.handle('site-perms', (e, op, a = {}) => {
+  if (op === 'list') return Object.entries(sitePerms()).map(([k, v]) => { const i = k.lastIndexOf('|'); return { origin: k.slice(0, i), kind: k.slice(i + 1), name: PERM_NAMES[k.slice(i + 1)] || k.slice(i + 1), value: v }; });
+  if (op === 'forget') { const s = { ...sitePerms() }; delete s[String(a.origin) + '|' + String(a.kind)]; saveSitePerms(s); return true; }
+  if (op === 'forget-all') { saveSitePerms({}); return true; }
+  return null;
+});
+
 /* ---------------- sessions ---------------- */
 function setupSession() {
   const ses = session.fromPartition(PARTITION);
@@ -125,6 +175,22 @@ function setupSession() {
   const pre = path.join(__dirname, 'page-preload.js');
   try { if (ses.registerPreloadScript) ses.registerPreloadScript({ type: 'frame', id: 'mn-dialogs', filePath: pre }); else ses.setPreloads([pre]); } catch (e) { console.error('preload', e); }
 
+  // Local files: tabs, frames and pop-ups can only load MiniNet's own pages and the Downloads folder.
+  // Everything else on the disk (documents, keys, MiniNet's own settings) can't be opened, whoever asks — a page,
+  // an AI tool, a redirect or an embedded frame. (Checked on the real path, so shortcuts/symlinks can't sneak out.)
+  try {
+    const real = p => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+    const roots = () => [real(__dirname), real(app.getPath('downloads'))];
+    ses.protocol.handle('file', req => {
+      let p; try { p = real(require('url').fileURLToPath(req.url)); } catch { return new Response('Not found', { status: 404 }); }
+      if (!roots().some(d => p === d || p.startsWith(d + path.sep))) {
+        startLog('blocked a local file: ' + p);
+        return new Response('<!doctype html><meta charset="utf-8"><body style="font-family:system-ui;background:#0c0822;color:#f3efff;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center"><div><div style="font-size:56px">🔒</div><h2>This file is private</h2><p style="color:#a69fcc">MiniNet tabs can only open files in your Downloads folder.</p></div>', { status: 403, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      }
+      return net.fetch(req.url, { bypassCustomProtocolHandlers: true });
+    });
+  } catch (e) { startLog('ERROR file guard ' + e.message); }
+
   ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (d, cb) => {
     if (state.adblock && d.resourceType !== 'mainFrame' && isAd(d.url)) {
       win && win.webContents.send('blocked', 'ad'); return cb({ cancel: true });
@@ -135,14 +201,34 @@ function setupSession() {
     cb({});
   });
 
-  const allow = ['notifications', 'media', 'fullscreen', 'clipboard-sanitized-write', 'clipboard-read', 'pointerLock', 'geolocation', 'speaker-selection'];
-  ses.setPermissionRequestHandler((wc, perm, cb) => cb(allow.includes(perm)));
-  ses.setPermissionCheckHandler((wc, perm) => allow.includes(perm) || perm === 'clipboard-write' || perm === 'background-sync');
+  // Harmless permissions are allowed; camera, microphone, location, notifications and reading the clipboard are asked
+  // once per site (the owner presses Allow or Block, and the choice is remembered — change it in Settings).
+  const FREE = ['fullscreen', 'clipboard-sanitized-write', 'pointerLock', 'speaker-selection'];
+  ses.setPermissionRequestHandler((wc, perm, cb, details = {}) => {
+    if (FREE.includes(perm)) return cb(true);
+    const kinds = permKinds(perm, details.mediaTypes);
+    if (!kinds.length) return cb(false);
+    const origin = permOrigin(details.requestingUrl || (wc && wc.getURL()));
+    if (origin === 'mininet') return cb(true);   // MiniNet's own pages
+    const saved = kinds.map(k => sitePerms()[origin + '|' + k]);
+    if (saved.every(v => v === 'allow')) return cb(true);
+    if (saved.some(v => v === 'block')) return cb(false);
+    askPermission(origin, kinds).then(cb, () => cb(false));
+  });
+  ses.setPermissionCheckHandler((wc, perm, requestingOrigin, details = {}) => {
+    if (FREE.includes(perm) || perm === 'clipboard-write' || perm === 'background-sync') return true;
+    const kinds = permKinds(perm, details.mediaType ? [details.mediaType] : undefined);
+    if (!kinds.length) return false;
+    const origin = permOrigin(requestingOrigin || (details && details.requestingUrl) || (wc && wc.getURL()));
+    if (origin === 'mininet') return true;
+    return kinds.every(k => sitePerms()[origin + '|' + k] === 'allow');
+  });
   session.defaultSession.setPermissionRequestHandler((wc, perm, cb) => cb(['media', 'clipboard-sanitized-write', 'speaker-selection'].includes(perm)));
 
   ses.on('will-download', (e, item) => {
     const id = Date.now() + Math.random().toString(36).slice(2, 6);
-    item.setSavePath(path.join(app.getPath('downloads'), item.getFilename()));
+    item.setSavePath(uniqueDownloadPath(item.getFilename()));
+    item.once('done', () => reservedDownloads.delete(item.getSavePath()));
     const send = (status) => win && win.webContents.send('download', {
       id, name: item.getFilename(), path: item.getSavePath(), url: item.getURL(),
       received: item.getReceivedBytes(), total: item.getTotalBytes(), status
@@ -206,7 +292,7 @@ function createWindow() {
     else if (p.selectionText) t.push({ label: 'Copy', role: 'copy' });
     if (t.length) Menu.buildFromTemplate(t).popup({ window: win });
   });
-  win.loadFile('shell.html');
+  win.loadFile(path.join(__dirname, 'shell.html'));
   win.on('maximize', () => win.webContents.send('win-state', 'max'));
   win.on('unmaximize', () => win.webContents.send('win-state', 'normal'));
   win.on('enter-full-screen', () => win.webContents.send('win-state', 'full'));
@@ -340,7 +426,7 @@ app.on('web-contents-created', (e, wc) => {
 
   // Pages inside tabs can never get into the browser's own files
   wc.on('will-navigate', (ev, url) => {
-    if (/^file:/i.test(url) && !url.startsWith(fileBase())) ev.preventDefault();
+    if (/^file:/i.test(url) && !url.startsWith(fileBase() + '/')) ev.preventDefault();
   });
 
   wc.setWindowOpenHandler(({ url, disposition, features }) => {
@@ -408,8 +494,17 @@ ipcMain.on('win', (e, cmd) => {
   if (cmd === 'full') win.setFullScreen(!win.isFullScreen());
 });
 ipcMain.on('settings', (e, s) => { Object.assign(state, s); });
-ipcMain.on('open-path', (e, p) => shell.openPath(p));
-ipcMain.on('show-item', (e, p) => shell.showItemInFolder(p));
+// The Downloads list can only open files in the Downloads folder, and asks before starting a program or script
+ipcMain.on('open-path', async (e, p) => {
+  if (!inDownloads(p)) { startLog('refused to open a path outside Downloads: ' + p); return; }
+  if (RUNNABLE.test(String(p))) {
+    const r = await dialog.showMessageBox(win || undefined, { type: 'warning', buttons: ['Cancel', 'Run it'], defaultId: 0, cancelId: 0, noLink: true,
+      title: 'Run this file?', message: `"${path.basename(p)}" is a program or script.`, detail: 'It can change your computer. Only run it if you trust where it came from — an AI or a website may have downloaded it.' });
+    if (r.response !== 1) return;
+  }
+  shell.openPath(p);
+});
+ipcMain.on('show-item', (e, p) => { if (inDownloads(p)) shell.showItemInFolder(p); });
 ipcMain.on('open-external', (e, u) => { if (/^https?:/i.test(u)) shell.openExternal(u); });
 ipcMain.handle('clear-data', async (e, what) => {
   const ses = session.fromPartition(PARTITION);
@@ -428,7 +523,12 @@ ipcMain.on('mn-dialog', async (e, d) => {
     if (ai !== undefined) return reply(ai.value);
     if (!win || win.isDestroyed()) return reply(d.type === 'confirm' ? false : d.type === 'prompt' ? null : undefined);
     const id = ++dialogSeq;
-    const v = await new Promise(ok => { dialogWait.set(id, ok); win.webContents.send('page-dialog', { id, ...d }); });
+    // nobody answers within 3 minutes (owner away): answer Cancel, so the page never stays frozen
+    const v = await new Promise(ok => {
+      const t = setTimeout(() => { dialogWait.delete(id); win && !win.isDestroyed() && win.webContents.send('page-dialog-cancel', { id }); ok(d.type === 'confirm' ? false : d.type === 'prompt' ? null : undefined); }, 3 * 60 * 1000);
+      dialogWait.set(id, val => { clearTimeout(t); ok(val); });
+      win.webContents.send('page-dialog', { id, ...d });
+    });
     reply(v);
   } catch { reply(d.type === 'confirm' ? false : d.type === 'prompt' ? null : undefined); }
 });
@@ -971,7 +1071,7 @@ function openCodexWindow() {
   const csz = fitSize(720, 780);
   codexWin = new BrowserWindow({ width: csz.width, height: csz.height, center: true, minWidth: 420, minHeight: 420, title: 'MiniNet Codex', backgroundColor: '#120d33', frame: false, icon: path.join(__dirname, 'icon.ico'),
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false } });
-  codexWin.loadFile('codex.html');
+  codexWin.loadFile(path.join(__dirname, 'codex.html'));
   codexWin.on('closed', () => { codexWin = null; });
 }
 // a desktop icon that opens the Codex chat window straight away (made once)
@@ -1077,11 +1177,17 @@ ipcMain.handle('account-signout', async (e, id) => {
 // "Keep me signed in": sites that use session-only cookies would sign you out every time the browser closes.
 // Save them (encrypted) when the browser closes and put them back when it opens.
 function keepFile() { return path.join(app.getPath('userData'), 'kept-sessions.bin'); }
+// Only the sites in the Accounts list are kept signed in this way. Banks and payment sites use session-only cookies on
+// purpose (closing the browser signs you out), so those are never saved to disk or brought back.
+function keepCookie(c) {
+  const d = String(c.domain || '').replace(/^\./, '').toLowerCase();
+  return SITES.some(s => { const base = s.domain.replace(/^\./, '').toLowerCase(); return d === base || d.endsWith('.' + base); });
+}
 async function saveSessionCookies() {
   try {
     const ses = session.fromPartition(PARTITION);
     await ses.cookies.flushStore();
-    const all = (await ses.cookies.get({})).filter(c => c.session && c.value && c.value.length < 4096).slice(0, 3000);
+    const all = (await ses.cookies.get({})).filter(c => c.session && c.value && c.value.length < 4096 && keepCookie(c)).slice(0, 3000);
     const json = JSON.stringify({ t: Date.now(), cookies: all });
     fs.writeFileSync(keepFile(), safeStorage.isEncryptionAvailable() ? safeStorage.encryptString(json) : Buffer.from(json));
   } catch (e) { console.error('keep sessions', e.message); }
@@ -1093,6 +1199,7 @@ async function restoreSessionCookies() {
     if (Date.now() - t > 30 * 864e5) return;   // older than 30 days: let them go
     const ses = session.fromPartition(PARTITION);
     for (const c of cookies) {
+      if (!keepCookie(c)) continue;   // files saved by older versions may still hold bank sessions: drop them
       const host = c.domain.replace(/^\./, '');
       const d = { url: (c.secure ? 'https://' : 'http://') + host + (c.path || '/'), name: c.name, value: c.value, path: c.path, secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite, expirationDate: Date.now() / 1000 + 14 * 86400 };
       if (c.domain.startsWith('.')) d.domain = c.domain;

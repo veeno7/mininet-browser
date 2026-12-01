@@ -69,10 +69,21 @@ function importFolder(src) {
 }
 
 // "*://*.youtube.com/*", "<all_urls>", "mini://*", "https://example.com/path*"
+// Like Chrome match patterns: scheme, host and path are checked separately, so "*://*.bank.com/*" can never
+// match "https://evil.example/?x=.bank.com/" (the old whole-address wildcard did).
 function matchOne(pattern, url) {
-  if (pattern === '<all_urls>' || pattern === '*') return /^(https?|mini):/.test(url);
-  const re = '^' + pattern.split('*').map(s => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$';
-  try { return new RegExp(re, 'i').test(url); } catch { return false; }
+  const p = String(pattern || '').trim();
+  if (p === '<all_urls>' || p === '*') return /^(https?|mini):/i.test(url);
+  const m = /^(\*|https?|mini):\/\/(\*|\*\.[^/*]+|[^/*]+)(\/.*)?$/i.exec(p);
+  if (!m) return false;
+  let u; try { u = new URL(url); } catch { return false; }
+  const scheme = u.protocol.replace(/:$/, '').toLowerCase(), want = m[1].toLowerCase();
+  if (want === '*' ? !/^https?$/.test(scheme) : scheme !== want) return false;
+  const host = u.hostname.toLowerCase(), h = m[2].toLowerCase();
+  if (h !== '*' && !(h.startsWith('*.') ? host === h.slice(2) || host.endsWith(h.slice(1)) : host === h)) return false;
+  const glob = m[3] || '/*';
+  const re = '^' + glob.split('*').map(s => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$';
+  try { return new RegExp(re, 'i').test((u.pathname || '/') + u.search); } catch { return false; }
 }
 function forUrl(url) {
   return list().filter(e => e.enabled && e.matches.some(p => matchOne(p, url))).map(e => {
@@ -100,4 +111,4 @@ function seedExample() {
   fs.writeFileSync(path.join(ROOT, '.seeded'), '1');
 }
 
-module.exports = { init, list, get, save, setEnabled, remove, importFolder, forUrl, root: () => ROOT };
+module.exports = { init, list, get, save, setEnabled, remove, importFolder, forUrl, matchOne, root: () => ROOT };

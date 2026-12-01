@@ -379,6 +379,7 @@ function showPanel(name) {
       <div class="set"><b>Privacy</b>
         <button class="btn wide" id="sClrCache">Clear cached files</button>
         <button class="btn wide" id="sClrData">Clear cookies &amp; site data (signs you out)</button></div>
+      <div class="set"><b>Site permissions</b><small>Sites you allowed or blocked from using your camera, microphone, location, notifications or clipboard.</small><div id="sPerms"><small>Loading…</small></div></div>
       <div class="set" style="border:0;text-align:center;color:var(--dim)"><img src="icon.png" style="width:44px"><br><b style="color:var(--ink)">MiniNet Browser</b> <span id="ver"></span><br>The real web, plus a tiny internet of your own.</div>`;
     $('#sTheme').onchange = e => { settings.theme = e.target.value; saveSettings(); };
     $('#sEngine').onchange = e => { settings.engine = e.target.value; saveSettings(); toast('Search engine: ' + ENGINES[settings.engine].name); };
@@ -393,6 +394,13 @@ function showPanel(name) {
     $('#sClrCache').onclick = async () => { await window.app.clearData('cache'); toast('Cache cleared'); };
     $('#sClrData').onclick = async () => { if (confirm('This signs you out of websites and erases MiniNet data too. Continue?')) { await window.app.clearData('all'); toast('Cookies & site data cleared'); tabs.forEach(t => t.wv.reload()); } };
     window.app.version().then(v => { const el = $('#ver'); if (el) el.textContent = 'v' + v; });
+    const paintPerms = async () => {
+      const box = $('#sPerms'); if (!box) return;
+      const list = await window.app.sitePerms('list').catch(() => []);
+      box.innerHTML = list.length ? list.map((p, i) => `<div class="pi"><div class="tx"><div>${esc(p.origin.replace(/^https?:\/\//, ''))}</div><small>${p.value === 'allow' ? '✓ Allowed' : '✕ Blocked'} · ${esc(p.name)}</small></div><button class="ic sm" data-pf="${i}" title="Forget (ask again next time)"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button></div>`).join('') : '<small>No site has asked yet.</small>';
+      box.querySelectorAll('[data-pf]').forEach(b => b.onclick = async () => { const p = list[+b.dataset.pf]; await window.app.sitePerms('forget', { origin: p.origin, kind: p.kind }); paintPerms(); });
+    };
+    paintPerms();
   }
 }
 
