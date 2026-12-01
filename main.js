@@ -524,7 +524,7 @@ function relayStart(conf) {
       tunnelEmit();
     } });
   tunnel.proc = { relay: r }; tunnel.status = 'starting'; tunnel.url = conf.relayUrl; tunnelEmit();
-  agent.onConfigSaved(() => { const p = tunnel.proc; if (p && p.relay) p.relay.refresh(); });
+  agent.onConfigSaved(() => { const p = tunnel.proc; if (p && p.relay) p.relay.refresh(); }, 'relay');
   r.start();
 }
 // Keep the laptop from sleeping while the link is on and it is plugged in (on battery it may sleep as usual).
@@ -999,20 +999,13 @@ async function codexFallback(text) {
     codexSend({ type: 'fallback-report', text: 'Orbit is still working on it — check the Orbit panel in MiniNet.' });
   } catch (err) { codexSend({ type: 'error', message: 'Could not hand the job to Orbit: ' + err.message }); }
 }
-ipcMain.handle('codex', async (e, op, a = {}) => {
-  if (op === 'status') { try { codexRun.thread = codexRun.thread || fs.readFileSync(path.join(codexDir(), '.mininet-thread'), 'utf8').trim() || null; } catch {} return { running: !!codexRun.proc, thread: codexRun.thread, exe: codexExe(), dir: codexDir() }; }
-  if (op === 'new') { codexRun.thread = null; try { fs.unlinkSync(path.join(codexDir(), '.mininet-thread')); } catch {} return true; }
-  if (op === 'stop') { const p = codexRun.proc; if (p) { if (process.platform === 'win32') execFile('taskkill', ['/T', '/F', '/PID', String(p.pid)], () => {}); else p.kill(); } return true; }
-  if (op === 'open-window') { openCodexWindow(); return true; }
-  if (op === 'show-browser') { if (win) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); } return true; }
-  if (op === 'win') { const w = BrowserWindow.fromWebContents(e.sender); if (w) { if (a.op === 'min') w.minimize(); if (a.op === 'close') w.close(); } return true; }
-  if (op === 'fallback') { codexFallback(String(a.text || '')); return true; }
-  if (op !== 'send') return null;
-  if (codexRun.proc) throw new Error('Codex is still working — wait or press Stop.');
-  const prompt = String(a.text || '').trim(); if (!prompt) return false;
+// Runs Codex once with a prompt: in MiniNet's own Codex conversation, or (last:true) in the newest Codex session on this
+// computer — the one an AI was in when it asked to be woken. Resolves when Codex finishes.
+function codexStart(prompt, a = {}) {
+  return new Promise(resolveRun => {
   const common = ['--json', '--skip-git-repo-check', '-c', 'sandbox_mode="workspace-write"', ...(a.model && /^[\w.\-]+$/.test(a.model) ? ['-m', String(a.model)] : []), ...(/^(low|medium|high|xhigh)$/.test(a.effort || '') ? ['-c', `model_reasoning_effort="${a.effort}"`] : [])];
   let hitLimit = false;
-  const args = codexRun.thread ? ['exec', 'resume', codexRun.thread, ...common, '-'] : ['exec', ...common, '-C', codexDir(), '-'];
+  const args = a.last ? ['exec', 'resume', '--last', ...common, '-'] : codexRun.thread ? ['exec', 'resume', codexRun.thread, ...common, '-'] : ['exec', ...common, '-C', codexDir(), '-'];
   const p = spawn(codexExe(), args, { cwd: codexDir(), windowsHide: true, env: process.env });
   codexRun.proc = p; codexSend({ type: 'start' });
   p.stdin.end(prompt);
@@ -1026,10 +1019,32 @@ ipcMain.handle('codex', async (e, op, a = {}) => {
       codexSend(j); }
   });
   p.stderr.on('data', d => { err += String(d); if (err.length > 4000) err = err.slice(-4000); });
-  p.on('error', er => { codexRun.proc = null; codexSend({ type: 'error', message: 'Could not start Codex: ' + er.message + '. Is the Codex CLI installed and signed in?' }); });
+  p.on('error', er => { codexRun.proc = null; codexSend({ type: 'error', message: 'Could not start Codex: ' + er.message + '. Is the Codex CLI installed and signed in?' }); resolveRun({ ok: false, error: er.message }); });
   p.on('exit', code => { codexRun.proc = null; const tail = err.split('\n').filter(x => x.trim() && !/Reading additional input/.test(x)).slice(-3).join(' ');
     if (!hitLimit && code && LIMIT_RE.test(tail)) { hitLimit = true; codexSend({ type: 'limit', message: tail.slice(0, 300) }); }
-    codexSend({ type: 'end', code, limit: hitLimit, error: code ? (tail || 'Codex stopped (code ' + code + ')') : '' }); });
+    codexSend({ type: 'end', code, limit: hitLimit, error: code ? (tail || 'Codex stopped (code ' + code + ')') : '' }); resolveRun({ ok: !code, error: code ? tail : '' }); });
+  });
+}
+// Wake-ups for Codex: wait while Codex is busy, then resume its newest session with the wake-up message
+async function codexWake(text) {
+  for (let i = 0; i < 120 && codexRun.proc; i++) await new Promise(r => setTimeout(r, 5000));
+  if (codexRun.proc) throw new Error('Codex is still busy after 10 minutes');
+  if (!fs.existsSync(codexExe()) && codexExe() !== 'codex') throw new Error('Codex is not installed on this computer');
+  codexStart(text, { last: true }).then(r => { if (!r.ok) startLog('Codex wake-up ended with an error: ' + String(r.error || '').slice(0, 200)); });
+  return true;
+}
+ipcMain.handle('codex', async (e, op, a = {}) => {
+  if (op === 'status') { try { codexRun.thread = codexRun.thread || fs.readFileSync(path.join(codexDir(), '.mininet-thread'), 'utf8').trim() || null; } catch {} return { running: !!codexRun.proc, thread: codexRun.thread, exe: codexExe(), dir: codexDir() }; }
+  if (op === 'new') { codexRun.thread = null; try { fs.unlinkSync(path.join(codexDir(), '.mininet-thread')); } catch {} return true; }
+  if (op === 'stop') { const p = codexRun.proc; if (p) { if (process.platform === 'win32') execFile('taskkill', ['/T', '/F', '/PID', String(p.pid)], () => {}); else p.kill(); } return true; }
+  if (op === 'open-window') { openCodexWindow(); return true; }
+  if (op === 'show-browser') { if (win) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); } return true; }
+  if (op === 'win') { const w = BrowserWindow.fromWebContents(e.sender); if (w) { if (a.op === 'min') w.minimize(); if (a.op === 'close') w.close(); } return true; }
+  if (op === 'fallback') { codexFallback(String(a.text || '')); return true; }
+  if (op !== 'send') return null;
+  if (codexRun.proc) throw new Error('Codex is still working — wait or press Stop.');
+  const prompt = String(a.text || '').trim(); if (!prompt) return false;
+  codexStart(prompt, a);
   return true;
 });
 ipcMain.handle('business', async (e, op, a = {}) => {
@@ -1115,9 +1130,13 @@ app.whenReady().then(async () => {
     popups: () => popupList(),
     mail,
     quit: () => { tunnelLog('closing for update/restart'); setTimeout(() => app.quit(), 200); },
-    relaySetup: () => relaySetup()
+    relaySetup: () => relaySetup(),
+    codexWake
   });
   startLog('AI control ready on port ' + agent.getConfig().port);
+  // AI apps set up before the data folder moved (e.g. Codex) still read the old settings file: keep those copies current
+  const syncOld = () => { if (!DATA.dir) return; const cur = path.join(app.getPath('userData'), 'agent.json'); for (const d of oldDataDirs()) { const f = path.join(d, 'agent.json'); try { if (fs.existsSync(f) && fs.readFileSync(f, 'utf8') !== fs.readFileSync(cur, 'utf8')) { fs.copyFileSync(cur, f); startLog('updated old settings copy ' + f); } } catch {} } };
+  syncOld(); agent.onConfigSaved(syncOld, 'old-copies');
   if (tunnelConf().on) setTimeout(() => { tunnelLog('auto-start ' + tunnelConf().provider); tunnelStart(); }, 3000);   // reopen the connector link if it was on
   else startLog('the always-on link is not switched on in this data folder (' + app.getPath('userData') + ')');
   // watchdog: a link that is switched on must be running. If starting it failed (no internet yet at sign-in, a

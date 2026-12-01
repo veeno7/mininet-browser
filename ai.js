@@ -5,6 +5,7 @@
 let driveTimer = null, aiPaused = false;
 const aiBar = $('#aiBar');
 window.app.on('agent-event', ev => {
+  if (ev.type === 'wake' && ev.text) toast('⏰ ' + ev.text);
   if (ev.type === 'activity') {
     if (ev.status === 'start') {
       aiBar.classList.add('show'); aiBar.classList.remove('paused');
@@ -257,23 +258,23 @@ async function ollamaPick() {
 const LOCAL_BRAINS = new Set(['ollama', 'lmstudio']);
 const LITE_TOOLS = new Set(['open_tab', 'navigate', 'go_back', 'snapshot', 'read_text', 'click', 'type', 'press_key', 'scroll', 'ask_user', 'get_email_code', 'business_info', 'find_client', 'save_client', 'log_client', 'save_deal', 'verify_payment']);
 // Ask one brain (provider) for the next step
-async function callBrain(pk, cv, sysExtra = '', exclude = null) {
+async function callBrain(pk, cv, sysExtra = '', exclude = null, model = null) {
   const p = prov(pk), sys = (await systemPrompt(pk)) + (sysExtra ? '\n' + sysExtra : '');
   let tools = await getTools(); if (exclude) tools = tools.filter(t => !exclude.has(t.name));
   if (LOCAL_BRAINS.has(pk)) tools = tools.filter(t => LITE_TOOLS.has(t.name)).map(t => ({ ...t, description: t.description.split(/(?<=\.)\s/)[0].slice(0, 140),
     inputSchema: { ...t.inputSchema, properties: Object.fromEntries(Object.entries(t.inputSchema.properties || {}).map(([k, v]) => [k, { type: v.type, ...(v.items ? { items: v.items } : {}), ...(v.enum ? { enum: v.enum } : {}) }])) } }));   // small local models: fewer, shorter tools
   const url = provUrl(pk);
   if (!url) throw new Error('Set the API address for the custom provider in Orbit settings.');
-  if (!modelName(pk)) throw new Error('Choose a model in Orbit settings.');
+  if (!modelName(pk) && !model) throw new Error('Choose a model in Orbit settings.');
   if (p.kind === 'anthropic') {
-    const r = await window.app.llm({ url, headers: { 'anthropic-version': '2023-06-01' }, body: toAnthropic(sys, tools, cv, pk), keyName: 'key.' + pk, keyHeader: 'x-api-key', keyPrefix: '' });
+    const r = await window.app.llm({ url, headers: { 'anthropic-version': '2023-06-01' }, body: model ? { ...toAnthropic(sys, tools, cv, pk), model } : toAnthropic(sys, tools, cv, pk), keyName: 'key.' + pk, keyHeader: 'x-api-key', keyPrefix: '' });
     if (!r.ok) throw new Error(r.error);
     const blocks = r.data.content || [];
     return { text: blocks.filter(b => b.type === 'text').map(b => b.text).join('\n').trim(), calls: blocks.filter(b => b.type === 'tool_use').map(b => ({ id: b.id, name: b.name, args: b.input || {} })) };
   }
-  if (pk === 'ollama') await ollamaPick();
+  if (pk === 'ollama' && !model) await ollamaPick();
   const extra = pk === 'openrouter' ? { 'HTTP-Referer': 'https://mininet.browser', 'X-Title': 'MiniNet Browser' } : {};
-  const r = await window.app.llm({ url, headers: extra, body: toOpenAI(sys, tools, cv, pk), keyName: p.key ? 'key.' + pk : null, timeoutMs: LOCAL_BRAINS.has(pk) ? 900000 : 180000 });
+  const r = await window.app.llm({ url, headers: extra, body: model ? { ...toOpenAI(sys, tools, cv, pk), model } : toOpenAI(sys, tools, cv, pk), keyName: p.key ? 'key.' + pk : null, timeoutMs: LOCAL_BRAINS.has(pk) ? 900000 : 180000 });
   if (!r.ok) {
     if ((pk === 'ollama' || pk === 'lmstudio') && /timed out/i.test(r.error)) throw new Error(p.name.split(' (')[0] + ' took too long to answer (' + r.error + '). The page may be too big for the local model — try a smaller step.');
     if ((pk === 'ollama' || pk === 'lmstudio') && /ECONNREFUSED/i.test(r.error)) throw new Error(p.name.split(' (')[0] + ' is not running. Start it on this computer (and pull a model that supports tools, e.g. "ollama pull qwen2.5:7b").');
@@ -304,14 +305,14 @@ function brainOrder() {
   const now = Date.now(), ready = list.filter(k => !(brainRest.get(k) && brainRest.get(k).until > now));
   return ready.length ? ready : list;   // all resting? try them anyway
 }
-async function callModel(cv = convo, sysExtra = '', exclude = null) {
-  const order = brainOrder();
+async function callModel(cv = convo, sysExtra = '', exclude = null, brain = null) {
+  const order = brain ? [brain.provider] : brainOrder();
   let lastErr = null; const errs = [];
   for (let i = 0; i < order.length; i++) {
     const pk = order[i];
     if (prov(pk).key && !(await window.app.secretHas('key.' + pk))) { lastErr = new Error(prov(pk).name + ' has no API key'); continue; }
     try {
-      const res = await callBrain(pk, cv, sysExtra, exclude);
+      const res = await callBrain(pk, cv, sysExtra, exclude, brain && brain.model);
       brainRest.delete(pk);
       if (pk !== orbit.provider) res.brain = pk;
       return res;
@@ -341,11 +342,11 @@ function unverified(answer, cv) {
 }
 const READ_TOOLS = new Set(['read_text', 'snapshot', 'screenshot']);
 const MOVE_TOOLS = new Set(['navigate', 'open_tab', 'click', 'type', 'press_key', 'go_back', 'scroll']);
-async function runLoop(cv, { client = 'Orbit', owner, sysExtra = '', exclude = null, shouldStop = () => false, onPaint = () => {}, onStep = () => {}, onTrace = () => {} } = {}) {
+async function runLoop(cv, { client = 'Orbit', owner, sysExtra = '', exclude = null, brain = null, shouldStop = () => false, onPaint = () => {}, onStep = () => {}, onTrace = () => {} } = {}) {
   let finalText = '', factChecked = false, readSinceMove = true, nudges = 0;
   for (let step = 0; step < 80; step++) {
     if (shouldStop()) { cv.push({ role: 'error', text: 'Stopped.' }); break; }
-    const res = await callModel(cv, sysExtra, exclude);
+    const res = await callModel(cv, sysExtra, exclude, brain);
     const msg = { role: 'assistant', text: res.text, calls: res.calls.map(c => ({ ...c, status: 'run' })) };
     cv.push(msg); onPaint();
     if (res.text) finalText = res.text;
@@ -414,13 +415,17 @@ async function sendOrbit(textOverride) {
 /* ---------------- helper agents (a team of Orbits, each in its own tab) ---------------- */
 const helpers = []; let helperSeq = 0;
 const HELPER_EXCLUDE = new Set(['start_helper', 'stop_helper', 'check_helpers', 'close_other_tabs']);
-function helperView(h) { return { name: h.name, task: h.task.slice(0, 300), status: h.status, tab: h.tab, steps: h.steps, seconds: Math.round(((h.ended || Date.now()) - h.t0) / 1000), started_by: h.by, report: (h.result || '').slice(0, 3000), error: h.error || undefined, trace: (h.trace || []).slice(-15) }; }
-async function startHelper({ task, url, by }) {
+function helperView(h) { return { name: h.name, brain: h.brain ? h.brain.provider + (h.brain.model ? ':' + h.brain.model : '') : 'Orbit\'s brain', task: h.task.slice(0, 300), status: h.status, tab: h.tab, steps: h.steps, seconds: Math.round(((h.ended || Date.now()) - h.t0) / 1000), started_by: h.by, report: (h.result || '').slice(0, 3000), error: h.error || undefined, trace: (h.trace || []).slice(-15) }; }
+async function brainReady(b) { return !!PROVIDERS[b.provider] && (!prov(b.provider).key || await window.app.secretHas('key.' + b.provider)); }
+async function startHelper({ task, url, by, brain }) {
   if (!task) throw new Error('Give the helper a task.');
+  if (brain && (brain.provider === 'orbit' || !brain.provider)) brain = null;
+  if (brain && !PROVIDERS[brain.provider]) throw new Error('Unknown brain "' + brain.provider + '". Use one of: ' + Object.keys(PROVIDERS).join(', ') + '.');
+  if (brain && !(await brainReady(brain))) throw new Error(prov(brain.provider).name + ' has no API key yet — the owner can add it in Orbit settings. Free offline choice: brain "ollama".');
   if (helpers.filter(h => h.status === 'running').length >= 8) throw new Error('8 helpers are already running — wait for some to finish (check_helpers) or stop one.');
-  if (!(await anyBrainReady())) throw new Error('Helpers use the AI brains chosen in Orbit settings, and none has an API key yet. Ask the owner to add one (or pick free Ollama) in Orbit settings.');
+  if (!brain && !(await anyBrainReady())) throw new Error('Helpers use the AI brains chosen in Orbit settings, and none has an API key yet. Ask the owner to add one (or pick free Ollama) in Orbit settings.');
   const n = ++helperSeq, name = 'Orbit · Helper ' + n, owner = 'helper:' + n;
-  const h = { n, name, owner, task, by: by || 'Orbit', status: 'running', steps: 0, result: '', tab: null, stop: false, t0: Date.now(), trace: [], cv: [{ role: 'user', text: task }] };
+  const h = { n, name, owner, task, brain: brain || null, by: by || 'Orbit', status: 'running', steps: 0, result: '', tab: null, stop: false, t0: Date.now(), trace: [], cv: [{ role: 'user', text: task }] };
   helpers.push(h);
   const r = await window.app.agentCall('open_tab', { url: url || 'https://www.google.com', background: true }, name, owner);
   if (r.ok) { try { h.tab = JSON.parse(r.result.content[0].text).opened; } catch {} }
@@ -428,17 +433,24 @@ async function startHelper({ task, url, by }) {
   const sys = `You are ${name}, a helper agent started by ${h.by}. Do only this job: ${task}
 Your own tab is tab ${h.tab}${url ? ` and it already shows ${url} — start there, and do not guess other addresses` : ''}. Work there (pass tab ${h.tab}, or leave tab out). Other AIs are working in other tabs at the same time — do not touch their tabs.
 If the owner must sign in somewhere, use ask_user to let them, then continue. When finished, reply with a short report of what you did and what you found.`;
-  runLoop(h.cv, { client: name, owner, sysExtra: sys, exclude: HELPER_EXCLUDE, shouldStop: () => h.stop, onStep: () => { h.steps++; }, onTrace: t => h.trace.push(t), onPaint: paintHelpers })
+  runLoop(h.cv, { client: name, owner, sysExtra: sys, exclude: HELPER_EXCLUDE, brain, shouldStop: () => h.stop, onStep: () => { h.steps++; }, onTrace: t => h.trace.push(t), onPaint: paintHelpers })
     .then(t => { h.result = t || '(finished without a report)'; h.status = h.stop ? 'stopped' : 'done'; })
     .catch(e => { h.status = 'failed'; h.error = e.message; })
     .finally(() => { h.ended = Date.now(); paintHelpers(); window.app.agentRelease(owner); toast(name + (h.status === 'done' ? ' finished' : ' ' + h.status)); });
   return { started: name, tab: h.tab, note: 'Working in the background. Use check_helpers to follow it.' };
 }
-AGENT_OPS.helper = async ({ op, task, url, by, name }) => {
-  if (op === 'start') return startHelper({ task, url, by });
+AGENT_OPS.helper = async ({ op, task, url, by, name, brain }) => {
+  if (op === 'start') return startHelper({ task, url, by, brain });
+  if (op === 'get') { const h = helpers.find(x => x.name === name); if (!h) throw new Error('No helper ' + name); return { task: h.task, brain: h.brain }; }
   if (op === 'list') return helpers.map(helperView);
   if (op === 'stop') { let k = 0; helpers.forEach(h => { if (h.status === 'running' && (name === 'all' || h.name.toLowerCase() === String(name).toLowerCase())) { h.stop = true; k++; } }); paintHelpers(); return { stopping: k }; }
   throw new Error('bad helper op');
+};
+AGENT_OPS['orbit-wake'] = async ({ text }) => {
+  for (let i = 0; i < 120 && running; i++) await new Promise(z => setTimeout(z, 5000));   // Orbit is busy: wait for it (up to 10 minutes)
+  if (running) throw new Error('Orbit is still busy');
+  sendOrbit(String(text || '').slice(0, 4000));
+  return true;
 };
 let helpersPaintT = 0;
 function paintHelpers() {
