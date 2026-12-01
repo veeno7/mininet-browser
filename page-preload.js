@@ -14,7 +14,11 @@ const patch = (a) => {
   try { delete window.IdentityProvider; } catch {}
   fix('prompt', function prompt(m, d) { const r = a('prompt', m, d); return r == null ? null : String(r); });
 };
-try {
+// Google's sign-in pages check that the page is exactly as real Chrome makes it: a changed alert() or a missing
+// sign-in feature makes Google answer "This browser or app may not be secure". Leave those pages untouched.
+const GOOGLE_SIGNIN = /^(accounts\.google\.com|accounts\.youtube\.com|gds\.google\.com)$/i;
+let untouched = false; try { untouched = GOOGLE_SIGNIN.test(location.hostname); } catch {}
+if (!untouched) try {
   if (contextBridge.executeInMainWorld) contextBridge.executeInMainWorld({ func: patch, args: [ask] });
   else { contextBridge.exposeInMainWorld('__mnDialog', ask); require('electron').webFrame.executeJavaScript('(' + patch.toString() + ')(window.__mnDialog)'); }
 } catch {}

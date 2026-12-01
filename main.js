@@ -233,6 +233,7 @@ const SHORTCUT_KEYS = new Set(['t', 'w', 'l', 'r', 'd', 'h', 'j', 'f', 'Tab', '=
 function injectExtensions(wc) {
   try {
     const url = agent.displayUrl(wc.getURL());
+    try { if (/^(accounts\.google\.com|accounts\.youtube\.com|gds\.google\.com)$/i.test(new URL(url).hostname)) return; } catch {}   // Google sign-in: keep the page exactly as Chrome makes it
     for (const e of ext.forUrl(url)) {
       if (e.css) wc.insertCSS(e.css).catch(() => {});
       if (e.js) wc.executeJavaScript(`try{(function(){\n${e.js}\n})()}catch(err){console.error('[MiniNet extension ${e.id}]',err)}`, false).catch(() => {});
