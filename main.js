@@ -1244,6 +1244,18 @@ app.whenReady().then(async () => {
   // AI apps set up before the data folder moved (e.g. Codex) still read the old settings file: keep those copies current
   const syncOld = () => { if (!DATA.dir) return; const cur = path.join(app.getPath('userData'), 'agent.json'); for (const d of oldDataDirs()) { const f = path.join(d, 'agent.json'); try { if (fs.existsSync(f) && fs.readFileSync(f, 'utf8') !== fs.readFileSync(cur, 'utf8')) { fs.copyFileSync(cur, f); startLog('updated old settings copy ' + f); } } catch {} } };
   syncOld(); agent.onConfigSaved(syncOld, 'old-copies');
+  // One-time notice (v1.19): public AI links no longer carry the master key, so anyone who set one up must copy the new link
+  try {
+    const flag = path.join(app.getPath('userData'), '.notice-link-v119');
+    const t = tunnelConf();
+    if (!fs.existsSync(flag) && (t.on || t.relayUrl || getNgrokKey())) {
+      win.webContents.once('did-finish-load', () => setTimeout(() => win && !win.isDestroyed() && win.webContents.send('notice', { id: 'link-v119',
+        title: 'Your AI connector link changed',
+        text: 'For your safety, the internet link no longer contains your master key. If you pasted a MiniNet link into Claude.ai, ChatGPT or another AI app, copy the new link from AI control and paste it there once.',
+        action: { label: 'Open AI control', panel: 'agents' } }), 2500));
+      fs.writeFileSync(flag, String(Date.now()));
+    }
+  } catch (e) { startLog('notice ' + e.message); }
   if (tunnelConf().on) setTimeout(() => { tunnelLog('auto-start ' + tunnelConf().provider); tunnelStart(); }, 3000);   // reopen the connector link if it was on
   else startLog('the always-on link is not switched on in this data folder (' + app.getPath('userData') + ')');
   // watchdog: a link that is switched on must be running. If starting it failed (no internet yet at sign-in, a

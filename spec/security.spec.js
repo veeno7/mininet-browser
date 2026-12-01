@@ -126,6 +126,10 @@ app.whenReady().then(async () => {
     const j = await reading;
     ok('C2 an outside AI reading a tab first gets an Allow card, then works', card && j.ok === true, `card=${card} ${JSON.stringify(j).slice(0, 120)}`);
     ok('C2 the relay is never told the master key', !JSON.stringify(agent.relayHello().auth).includes(require('crypto').createHash('sha256').update(cfg.token).digest('hex')));
+    // B1 (v1.17): a fresh install with Business never set up does not open WhatsApp by itself
+    const anyWa = require('electron').webContents.getAllWebContents().some(w => w.getType() === 'webview' && /web\.whatsapp\.com/.test(w.getURL()));
+    ok('B1 a fresh install does not open a WhatsApp tab by itself', !anyWa, 'WhatsApp tab was opened');
+    ok('B1 the "link changed" notice is not shown to people who never set up a public link', !fs.existsSync(path.join(PROF, '.notice-link-v119')));
   } catch (e) { ok('spec crashed', false, e.stack); }
   console.log(`\n${pass} passed, ${fail} failed`);
   srv.close(); try { fs.rmSync(ROOT, { recursive: true, force: true }); } catch {}
