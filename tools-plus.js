@@ -424,7 +424,7 @@ function install(TOOLS, h) {
       }
       if (a.reload) { wc.reload(); await waitLoad(wc); did.push('reloaded'); }
       if (a.back && wc.navigationHistory.canGoBack()) { wc.navigationHistory.goBack(); await waitLoad(wc); did.push('went back'); }
-      if (a.url) { const t = await h.shellReq('resolve', { url: String(a.url) }); await wc.loadURL(t).catch(() => {}); await waitLoad(wc); did.push('opened ' + a.url); }
+      if (a.url) { const t = await h.shellReq('resolve', { url: h.checkNavUrl ? h.checkNavUrl(a.url) : String(a.url) }); await wc.loadURL(t).catch(() => {}); await waitLoad(wc); did.push('opened ' + a.url); }
       return text({ tab: tab.id, did, url: displayUrl(wc.getURL()), title: wc.getTitle(), next: 'Take a snapshot to see the page as it is now.' });
     }
   };

@@ -96,7 +96,8 @@ const SNAPSHOT_JS = (maxEl, maxText, start = 1) => `(() => {
     if (!name && e.querySelector('img[alt]')) name = e.querySelector('img[alt]').alt;
     let line = '[' + n + '] ' + tag + (role ? '(' + role + ')' : '') + ' "' + name + '"';
     if (tag === 'a') line += ' -> ' + (e.getAttribute('href') || '').slice(0, 100);
-    if ((tag === 'input' || tag === 'textarea' || tag === 'select') && e.value) line += ' value="' + String(e.value).slice(0, 60) + '"';
+    const sensitive = tag === 'input' && (/^password$/i.test(e.type || '') || /one-time-code|cc-number|cc-csc|cc-exp/i.test(e.getAttribute('autocomplete') || '') || /pass|pwd|\\botp\\b|cvv|cvc|\\bpin\\b|card.?num|secret|security.?code/i.test(((e.name || '') + ' ' + (e.id || '') + ' ' + (e.getAttribute('aria-label') || ''))));
+    if ((tag === 'input' || tag === 'textarea' || tag === 'select') && e.value) line += sensitive ? ' [value hidden]' : ' value="' + String(e.value).slice(0, 60) + '"';
     if (e.checked) line += ' [checked]';
     if (e.disabled) line += ' [disabled]';
     if (r.bottom < 0 || r.top > innerHeight) line += ' (offscreen)';
@@ -225,7 +226,7 @@ function pressKey(wc, combo) {
 }
 function checkNavUrl(u) {
   const s = String(u || '').trim();
-  if (/^(file|chrome|devtools|view-source):/i.test(s)) throw new Error('For safety, AI agents cannot open local files or internal browser pages.');
+  if (/^(file|chrome|devtools|view-source|data|javascript|blob):/i.test(s)) throw new Error('For safety, AI agents cannot open local files, internal browser pages, or data/script/blob URLs.');
   return s;
 }
 
@@ -591,8 +592,8 @@ function saveMission(m, now) {
 }
 function redact(name, a) {
   const o = { ...(a || {}) };
-  const secret = /pass|pwd|card|cvv|cvc|otp|pin|secret|token|iban|account.?num/i;
-  if (name === 'type' && (secret.test(String(o.selector || '')) || secret.test(String(o.field || '')))) o.text = '•••• (hidden)';
+  const secret = /pass|pwd|password|card|cvv|cvc|otp|pin|secret|token|iban|account.?num|security.?code|one.?time|passcode/i;
+  if (name === 'type' && (a && a.__secret || secret.test(String(o.selector || '')) || secret.test(String(o.field || '')))) o.text = '•••• (hidden)';
   if (name === 'run_js' && o.code) o.code = String(o.code).slice(0, 400);
   return o;
 }
@@ -851,7 +852,7 @@ Object.assign(TOOLS, {
 
 Object.assign(TOOLS, biz.TOOLS);
 // stronger hands: scroll/wait/click upgrades, find, assert, recover, read_screen (OCR)
-require('./tools-plus').install(TOOLS, { tabWC, pointFor, js, fjs, framesOf, refFrames, text, sleep, waitLoad, displayUrl, pressKey,
+require('./tools-plus').install(TOOLS, { tabWC, pointFor, js, fjs, framesOf, refFrames, text, sleep, waitLoad, displayUrl, pressKey, checkNavUrl,
   shellReq: (...x) => shellReq(...x), ocr: png => require('./ocr').ocrPng(png) });
 // wake-ups: an AI rests while something slow finishes, and MiniNet wakes it (writes in its chat, resumes Codex, restarts helpers)
 let codexWakeFn = null;
@@ -871,9 +872,25 @@ function toolList(level = 'full') {
   }));
 }
 
+// Is the field an AI is about to type into a password / card / one-time-code field? (checked on the live page)
+const SENSITIVE_FIELD_JS = sel => `(() => { let e = ${sel ? `(window.__mnQ ? window.__mnQ(${JSON.stringify(sel)}) : document.querySelector(${JSON.stringify(sel)}))` : 'document.activeElement'};
+  while (!${JSON.stringify(sel)} && e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;
+  if (e && e.tagName === 'LABEL' && e.control) e = e.control; if (!e || e.tagName !== 'INPUT') return false;
+  if (/^password$/i.test(e.type || '')) return true;
+  if (/one-time-code|cc-number|cc-csc|cc-exp|current-password|new-password/i.test(e.getAttribute('autocomplete') || '')) return true;
+  return /pass|pwd|\\botp\\b|cvv|cvc|\\bpin\\b|card.?num|secret|security.?code/i.test((e.name || '') + ' ' + (e.id || '') + ' ' + (e.getAttribute('aria-label') || '') + ' ' + (e.placeholder || '')); })()`;
+async function typeIsSensitive(a) {
+  if (/pass|pwd|card|cvv|cvc|otp|\bpin\b|secret|security.?code|one.?time|passcode/i.test(String(a.selector || '') + ' ' + String(a.field || ''))) return true;
+  try {
+    const { wc } = await tabWC(a.tab);
+    const frame = a.ref != null ? ((refFrames.get(wc.id) || new Map()).get(+a.ref) || wc.mainFrame) : wc.mainFrame;
+    const sel = a.ref != null ? `[data-mn-ref="${+a.ref}"]` : a.selector || null;
+    return !!(await fjs(frame, SENSITIVE_FIELD_JS(sel), 3000));
+  } catch { return false; }
+}
 function summarize(name, a) {
   if (name === 'click') return a.ref != null ? `click [${a.ref}]` : a.text ? `click “${String(a.text).slice(0, 30)}”` : 'click';
-  if (name === 'type') return `type “${String(a.text || '').slice(0, 30)}”`;
+  if (name === 'type') return a.__secret ? 'type •••• (hidden)' : `type “${String(a.text || '').slice(0, 30)}”`;
   if (name === 'navigate' || name === 'open_tab') return `${name === 'navigate' ? 'go to' : 'open'} ${String(a.url || '').slice(0, 50)}`;
   if (name === 'save_extension') return `build extension “${a.name}”`;
   return name.replace(/_/g, ' ');
@@ -892,7 +909,10 @@ function prompt(key, op, args) {
 }
 function waitShort(p) { return Promise.race([p, new Promise(r => setTimeout(() => r(WAITING), TOOL_WAIT))]); }
 const approvals = new Map();   // client -> { plan, t }
-const NO_APPROVAL_NEEDED = new Set(['wake_list', 'wait_for_events', 'list_skills', 'business_status', 'business_info', 'find_client', 'audit_log', 'list_accounts', 'list_downloads', 'answer_dialog', 'check_helpers', 'mission_report', 'list_tabs', 'snapshot', 'read_text', 'screenshot', 'wait_for', 'list_extensions', 'get_extension', 'request_permission', 'ask_user', 'show_message']);
+// Only these work before the owner has allowed an AI: asking permission and talking to the owner.
+// Reading tabs, accounts, email or business data is also "using the browser" (it shows the owner's private pages),
+// so it needs the same one-time Allow as clicking and typing. wake_list stays open: a woken AI checks its own wake-ups.
+const NO_APPROVAL_NEEDED = new Set(['wake_list', 'request_permission', 'ask_user', 'show_message', 'list_skills']);
 function setApproved(client, plan) { approvals.set(client, { plan: plan || '', t: Date.now() }); notify({ type: 'approvals' }); }
 async function ensureApproved(client, name, args) {
   if (cfg.mode === 'auto' || client === 'Orbit' || /^Orbit · Helper \d+$/.test(client) || approvals.has(client) || isTrusted(client) || NO_APPROVAL_NEEDED.has(name)) return;
@@ -907,7 +927,7 @@ const owners = new Map();            // owner key -> { tab (current), tabs: Map(
 const IDLE_MS = 3 * 60 * 1000;       // an AI that has been quiet this long gives its tabs back
 const AGENT_COLORS = ['#2dd4bf', '#f59e0b', '#a78bfa', '#f472b6', '#60a5fa', '#34d399', '#fb7185', '#facc15'];
 let colorSeq = 0;
-function busyOwnerOf(tabId, exceptKey) { for (const [k, o] of owners) { const t = o.tabs.get(tabId); if (k !== exceptKey && t && Date.now() - t < IDLE_MS) return { key: k, ...o }; } return null; }
+function busyOwnerOf(tabId, exceptKey, within = IDLE_MS) { for (const [k, o] of owners) { const t = o.tabs.get(tabId); if (k !== exceptKey && t && Date.now() - t < within) return { key: k, ...o }; } return null; }
 function anotherBusy(key) { for (const [k, o] of owners) if (k !== key && Date.now() - o.at < 60000) return true; return false; }
 function badge(tabId) { // show the most recent AI working in a tab (or none)
   let best = null; for (const o of owners.values()) { const t = o.tabs.get(tabId); if (t && Date.now() - t < IDLE_MS && (!best || t > best.t)) best = { t, o }; }
@@ -935,10 +955,18 @@ setInterval(() => {
 
 /* page pop-ups: an AI working in a tab answers them (OK by default, or as set with answer_dialog); otherwise the owner does */
 const dialogAnswers = new Map(), dialogLog = new Map();
+// "Are you sure?" pop-ups that can't be undone go to the owner unless the AI chose the answer itself with answer_dialog
+const RISKY_DIALOG = /delet|remov|eras|destroy|permanent|irrevers|can(no|')?t be undone|pay|purchas|buy|order|checkout|transfer|send money|withdraw|charge|subscri|cancel (your|my|the)? ?(account|plan|membership|order)|close (your|my|the)? ?account|deactivat|unlink|revoke|publish|post (this|it|now)|discard|leave without saving/i;
 async function pageDialog(wcId, d) {
   const t = (await shellReq('list')).find(x => x.wcId === wcId); if (!t) return undefined;
-  const pre = dialogAnswers.get(t.id), busy = busyOwnerOf(t.id);
+  // only a tab an AI touched in the last 30 s counts as "the AI's", so the owner's own pop-ups go to the owner
+  const pre = dialogAnswers.get(t.id), busy = busyOwnerOf(t.id, undefined, 30000);
   if (!pre && !busy) return undefined;
+  if (!pre && d.type !== 'alert' && RISKY_DIALOG.test(String(d.message || ''))) {
+    if (!dialogLog.has(t.id)) dialogLog.set(t.id, []);
+    dialogLog.get(t.id).push(`${d.type} pop-up "${String(d.message).slice(0, 200)}" looked final (it can't be undone), so the owner was asked to answer it. To answer such a pop-up yourself, call answer_dialog first`);
+    return undefined;   // the owner's own pop-up card shows it
+  }
   if (pre) dialogAnswers.delete(t.id);
   const accept = pre ? pre.accept : true;
   const value = d.type === 'alert' ? undefined : d.type === 'confirm' ? accept : (accept ? (pre && pre.text != null ? String(pre.text) : d.def) : null);
@@ -983,6 +1011,8 @@ async function callInner(name, args = {}, client = 'AI agent', ownerKey) {
   }
   if (name === 'open_tab' && args.background == null && anotherBusy(key)) args.background = true;
   if (args.tab != null && +args.tab < 1000) shellReq('follow', { id: +args.tab }).catch(() => {});
+  // passwords and codes the AI types never end up in the activity bar, the audit log or a mission record
+  if (name === 'type' && args.text != null && await typeIsSensitive(args)) Object.defineProperty(args, '__secret', { value: true, enumerable: false });
   const popsBefore = new Set(popupsFn().map(p => p.id));
   const entry = { t: Date.now(), client, tool: name, summary: summarize(name, args || {}), ok: null };
   log.unshift(entry); if (log.length > 200) log.pop();
@@ -1189,6 +1219,10 @@ async function onRequest(req, res) {
   if (!cfg.enabled) return send(res, 503, { error: 'AI control is switched off in MiniNet Browser settings' });
   const who = authed(req, url);
   if (!who) return send(res, 401, { error: 'Missing or wrong token. Find it in MiniNet Browser → AI control.' });
+  // The master key works only for apps on this computer. Anything arriving through the public link (ngrok,
+  // Cloudflare, the always-on relay) must use a connector link with its own key, which the owner can remove alone.
+  const viaInternet = !!(req.headers['x-forwarded-for'] || req.headers['ngrok-trace-id'] || req.headers['cf-connecting-ip'] || req.headers['cf-ray']);
+  if (who.id === 'main' && viaInternet) return send(res, 403, { error: 'This link uses the master key, which only works on this computer. In MiniNet Browser → AI control, copy the connector link (it has its own key) and paste that into your AI app instead.' });
 
   if (url.pathname === '/mcp' || url.pathname === '/mcp/') {
     if (req.method === 'GET') return send(res, 405, { error: 'Use POST' }, { Allow: 'POST' });
@@ -1265,7 +1299,7 @@ function init({ userData, shell, onEvent, accounts, popups, quit, mail, relaySet
 // fingerprints (never the keys themselves) of every valid link key with its access level, and the tool list each level sees.
 function relayHello() {
   const h = t => crypto.createHash('sha256').update(String(t)).digest('hex');
-  const auth = [{ h: h(cfg.token), level: 'full' }, ...(cfg.links || []).map(l => ({ h: h(l.token), level: l.level }))];
+  const auth = (cfg.links || []).map(l => ({ h: h(l.token), level: l.level }));   // the master key never works through the relay
   const tools = {}; for (const lv of Object.keys(LEVELS)) tools[lv] = toolList(lv);
   return { auth, tools, server: { serverInfo: { name: 'mininet-browser', title: 'MiniNet Browser', version: require('./package.json').version }, instructions: INSTRUCTIONS } };
 }

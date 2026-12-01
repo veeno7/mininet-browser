@@ -37,5 +37,6 @@ contextBridge.exposeInMainWorld('app', {
   secretSet: (key, value) => ipcRenderer.invoke('secret-set', { key, value }),
   secretHas: (key) => ipcRenderer.invoke('secret-has', key),
   llm: (req) => ipcRenderer.invoke('llm', req),
-  transcribe: (req) => ipcRenderer.invoke('transcribe', req)
+  transcribe: (req) => ipcRenderer.invoke('transcribe', req),
+  sitePerms: (op, a) => ipcRenderer.invoke('site-perms', op, a)
 });

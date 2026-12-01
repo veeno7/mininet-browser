@@ -45,12 +45,20 @@ AGENT_OPS.approve = ({ client, plan, action }, id) => card(id, `
   ${plan ? `<div class="plan">${esc(plan)}</div>` : `<div class="plan">First step: ${esc(action || 'act on a page')}</div>`}
   <small>Once allowed, it carries on by itself — signing in, accepting cookies, clicking Continue. <b>Always allow</b> means it never has to ask again (change it any time in AI control). You can press Stop AI whenever you like.</small>
   <input placeholder="Optional message to the AI">
-  <div class="acts"><button class="btn sun" data-a="always">Always allow</button><button class="btn" data-a="allow">Just this time</button><button class="btn" data-a="deny">Deny</button></div>`,
+  <div class="acts"><button class="btn sun" data-a="allow">Just this time</button><button class="btn" data-a="always">Always allow</button><button class="btn" data-a="deny">Deny</button></div>`,
   (el, done) => {
     const msg = () => el.querySelector('input').value.trim();
     el.querySelector('[data-a=always]').onclick = () => done({ allow: true, always: true, reason: msg() });
     el.querySelector('[data-a=allow]').onclick = () => done({ allow: true, reason: msg() });
     el.querySelector('[data-a=deny]').onclick = () => done({ allow: false, reason: msg() });
+  });
+AGENT_OPS.permission = ({ host, what = [] }, id) => card(id, `
+  <div class="hd"><img src="icon.png"><b>${esc(host)} wants ${esc(what.join(' and '))}</b></div>
+  <small>Only allow sites you trust. Your choice is remembered for this site — change it any time in Settings → Site permissions.</small>
+  <div class="acts"><button class="btn" data-a="allow">Allow</button><button class="btn sun" data-a="block">Block</button></div>`,
+  (el, done) => {
+    el.querySelector('[data-a=allow]').onclick = () => done({ allow: true });
+    el.querySelector('[data-a=block]').onclick = () => done({ allow: false });
   });
 AGENT_OPS.ask = ({ client, question, options = [] }, id) => card(id, `
   <div class="hd"><img src="icon.png"><b>${esc(client)} is asking you</b></div>
@@ -642,7 +650,11 @@ async function renderAgents(body) {
   body.querySelectorAll('[data-ldel]').forEach(b => b.onclick = async () => { if (!confirm('Remove this link? That AI app will lose access at once.')) return; await window.app.agentConfig({ removeLink: b.dataset.ldel }); showPanel('agents'); });
   body.querySelectorAll('[data-lvl]').forEach(sel => sel.onchange = async () => { await window.app.agentConfig({ linkLevel: { id: sel.dataset.lvl, level: sel.value } }); toast('Access changed'); });
   body.querySelectorAll('[data-lcopy]').forEach(b => b.onclick = async () => { const l = (c.links || []).find(x => x.id === b.dataset.lcopy); const t = await window.app.tunnel('status'); const base = t.provider === 'relay' && t.relayUrl ? t.relayUrl : t.status === 'on' && t.url; if (!base) return toast('Turn on the connector link first'); window.app.copy(`${base}/t/${l.token}/mcp`); toast(l.name + ' link copied — keep it private'); });
-  paintTunnel(await window.app.tunnel('status'), c.token);
+  // The public link carries its own key ("Internet connector"), never the master key: it can be removed on its own
+  // in the list above, and the master key is refused from the internet anyway.
+  let net = (c.links || []).find(l => l.name === 'Internet connector');
+  if (!net) { const c2 = await window.app.agentConfig({ addLink: { name: 'Internet connector', level: 'full' } }); net = (c2.links || []).find(l => l.name === 'Internet connector'); }
+  paintTunnel(await window.app.tunnel('status'), net ? net.token : '');
   window.app.agentTools().then(t => { const el = $('#agTools'); if (el) el.textContent = t.map(x => x.name).join(' · '); });
   renderAgentLog();
 }
@@ -843,6 +855,7 @@ window.app.on('page-dialog', d => {
       if (inp) { inp.onkeydown = e => { if (e.key === 'Enter') ok(); }; setTimeout(() => { inp.focus(); inp.select(); }, 30); }
     }).then(v => window.app.pageDialogAnswer(d.id, v));
 });
+window.app.on('page-dialog-cancel', ({ id }) => { const el = openCards.get('dlg' + id); if (el) { el.remove(); openCards.delete('dlg' + id); } });
 
 
 /* ================= Accounts: sign in once, stay signed in ================= */
