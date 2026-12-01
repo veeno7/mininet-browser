@@ -65,6 +65,8 @@ async function pageScroll(o) {
 }
 
 // Is this text on screen? If it is on the page but out of view, bring it into view.
+// is this text anywhere in the page (not only on screen)?
+function pageHas({ needle }) { return !!document.body && document.body.innerText.toLowerCase().includes(String(needle).toLowerCase()); }
 function pageUntil(o) {
   const want = String(o.needle).toLowerCase(), w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   let n, off = null;
@@ -299,7 +301,8 @@ function install(TOOLS, h) {
           for (const f of framesOf(wc)) { const hit = await ask(f, pageUntil, { needle: a.until }); if (hit) return text({ found: true, after_steps: i, text: hit.text, url: displayUrl(wc.getURL()) }); }
           if (i === max) break;
           const r = await step(); await sleep(250);
-          if (r.moved === false && (r.atEnd || r.atStart)) { await sleep(800); for (const f of framesOf(wc)) { const hit = await ask(f, pageUntil, { needle: a.until }); if (hit) return text({ found: true, after_steps: i + 1, text: hit.text }); } return text({ found: false, reason: `reached the ${r.atEnd ? 'end' : 'start'} of ${r.scroller} without seeing "${a.until}"`, steps: i + 1 }); }
+          if (r.moved === false && (r.atEnd || r.atStart)) { await sleep(800); for (const f of framesOf(wc)) { const hit = await ask(f, pageUntil, { needle: a.until }); if (hit) return text({ found: true, after_steps: i + 1, text: hit.text }); } const anywhere = (await Promise.all(framesOf(wc).map(f => ask(f, pageHas, { needle: a.until })))).some(Boolean);
+            return text({ found: false, reason: anywhere ? `reached the ${r.atEnd ? 'end' : 'start'} of ${r.scroller} without seeing "${a.until}" on screen (it is somewhere on the page — try scroll with within, or find it)` : `"${a.until}" is not anywhere on this page (scrolled to the ${r.atEnd ? 'end' : 'start'})`, steps: i + 1 }); }
         }
         return text({ found: false, reason: `"${a.until}" did not appear after ${max} steps`, steps: max });
       }

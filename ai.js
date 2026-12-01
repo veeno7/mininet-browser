@@ -256,7 +256,7 @@ async function ollamaPick() {
   } catch {}
 }
 const LOCAL_BRAINS = new Set(['ollama', 'lmstudio']);
-const LITE_TOOLS = new Set(['open_tab', 'navigate', 'go_back', 'snapshot', 'read_text', 'click', 'type', 'press_key', 'scroll', 'ask_user', 'get_email_code', 'business_info', 'find_client', 'save_client', 'log_client', 'save_deal', 'verify_payment']);
+const LITE_TOOLS = new Set(['open_tab', 'navigate', 'go_back', 'snapshot', 'read_text', 'click', 'type', 'press_key', 'scroll', 'ask_user', 'wake_me', 'get_email_code', 'business_info', 'find_client', 'save_client', 'log_client', 'save_deal', 'verify_payment']);
 // Ask one brain (provider) for the next step
 async function callBrain(pk, cv, sysExtra = '', exclude = null, model = null) {
   const p = prov(pk), sys = (await systemPrompt(pk)) + (sysExtra ? '\n' + sysExtra : '');
@@ -441,7 +441,7 @@ If the owner must sign in somewhere, use ask_user to let them, then continue. Wh
 }
 AGENT_OPS.helper = async ({ op, task, url, by, name, brain }) => {
   if (op === 'start') return startHelper({ task, url, by, brain });
-  if (op === 'get') { const h = helpers.find(x => x.name === name); if (!h) throw new Error('No helper ' + name); return { task: h.task, brain: h.brain }; }
+  if (op === 'get') { const h = helpers.find(x => x.name === name); if (!h) throw new Error('No helper ' + name); return { task: h.task, brain: h.brain, by: h.by }; }
   if (op === 'list') return helpers.map(helperView);
   if (op === 'stop') { let k = 0; helpers.forEach(h => { if (h.status === 'running' && (name === 'all' || h.name.toLowerCase() === String(name).toLowerCase())) { h.stop = true; k++; } }); paintHelpers(); return { stopping: k }; }
   throw new Error('bad helper op');

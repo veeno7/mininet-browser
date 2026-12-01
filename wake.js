@@ -20,6 +20,9 @@ const NEW_CHAT = [   // where a NEW chat starts, for an AI whose chat address Mi
 const PAGE_CONDS = ['text', 'gone', 'url_contains', 'title_contains', 'selector', 'done_loading'];
 const ALL_CONDS = [...PAGE_CONDS, 'download', 'whatsapp_from', 'email_from', 'seconds'];
 const TICK = 4000, RETRY_MS = 90e3, MAX_DELIVERY_TRIES = 3;
+const CONTINUE_AFTER = 3 * 60e3, CONTINUE_GAP = 5 * 60e3, MAX_CONTINUES = 12;   // missions: wake a quiet AI after 3 min, at most every 5 min, 12 times
+// where the newest conversation is listed, for AIs whose chat address MiniNet does not know (wake the existing chat, not a new one)
+const RECENT = { 'claude.ai': { list: 'https://claude.ai/recents', link: 'a[href^="/chat/"]' }, 'chatgpt.com': { list: 'https://chatgpt.com/', link: 'nav a[href^="/c/"], aside a[href^="/c/"], a[href^="/c/"]' } };
 
 function aiChatUrl(u) { try { const x = new URL(u); return x.protocol === 'https:' && AI_CHAT_HOSTS.some(h => x.hostname === h || x.hostname.endsWith('.' + h)) ? x.href : null; } catch { return null; } }
 const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -43,7 +46,9 @@ const CLICK_SEND = `(() => { const box = document.querySelector('[data-mn-wake]'
   if (!b) return false; b.click(); return true; })()`;
 
 function install(TOOLS, x) {
-  const { tabWC, js, sleep, waitLoad, pressKey, shellReq, notify = () => {}, audit = () => {}, downloadsDir, events, eventSeq, startHelper, helperInfo, orbitWake, codexWake } = x;
+  const { tabWC, js, sleep, waitLoad, pressKey, shellReq, notify = () => {}, audit = () => {}, downloadsDir, events, eventSeq, startHelper, helperInfo, orbitWake, codexWake,
+    missions = () => [], activity = () => ({ busy: 0, last: 0 }), paused = () => false } = x;
+  const continued = new Map();   // mission id -> { n, last }
   let dir = '', watches = [], seq = 0, homes = {}, busy = false, timer = null;
   const file = () => path.join(dir, 'wakeups.json');
   const save = () => { try { const t = file() + '.tmp'; fs.writeFileSync(t, JSON.stringify({ seq, homes, watches: watches.slice(-300) }, null, 1)); fs.renameSync(t, file()); } catch {} };
@@ -57,11 +62,11 @@ function install(TOOLS, x) {
     const u = aiChatUrl(chatUrl) || homes[norm(who)];
     if (u) return { kind: 'chat', url: u };
     const nc = NEW_CHAT.find(([re]) => re.test(who));
-    if (nc) return { kind: 'chat', url: nc[1], fresh: true };
+    if (nc) { const host = new URL(nc[1]).hostname; return RECENT[host] ? { kind: 'chat', url: nc[1], recent: true } : { kind: 'chat', url: nc[1], fresh: true }; }
     return { kind: 'inbox' };
   }
   function describeChannel(c) {
-    return c.kind === 'chat' ? (c.fresh ? `by starting a new chat at ${c.url} with your note (tell me your chat address with chat_url to be woken in this same chat)` : `by writing in your chat at ${c.url}`)
+    return c.kind === 'chat' ? (c.recent ? `by writing in your most recent chat on ${new URL(c.url).hostname} (give chat_url to be sure it is this one)` : c.fresh ? `by starting a new chat at ${c.url} with your note (tell me your chat address with chat_url to be woken in this same chat)` : `by writing in your chat at ${c.url}`)
       : c.kind === 'codex' ? 'by resuming your Codex session' : c.kind === 'helper' ? 'by starting you again as a MiniNet helper with the same brain' : c.kind === 'orbit' ? 'by writing in the Orbit chat'
       : 'MiniNet does not know how to reach you: it will keep the wake-up in wake_list and tell the owner';
   }
@@ -79,6 +84,7 @@ function install(TOOLS, x) {
     if (c.whatsapp_from != null) return `a new WhatsApp message arrived${c.whatsapp_from ? ' in the chat "' + c.whatsapp_from + '"' : ''}`;
     if (c.email_from != null) return `a new email arrived${c.email_from ? ' from "' + c.email_from + '"' : ''}`;
     if (c.seconds != null) return `${c.seconds} seconds passed`;
+    if (c.mission) return `your mission ${c.mission} is not finished and you went quiet`;
     return 'the condition was met';
   }
   async function met(w) {
@@ -114,15 +120,21 @@ function install(TOOLS, x) {
     const late = Date.now() - w.t;
     const head = hit.timeout ? `⏰ MiniNet wake-up for ${w.by}: what you were waiting for did NOT happen within ${ago(late)} (${describeCond(w)} — not yet).`
       : `⏰ MiniNet wake-up for ${w.by}: ${hit.what}${w.tab != null ? ` in MiniNet tab ${w.tab}` : ''} (${ago(late)} after you asked me to watch).`;
+    if (w.cond.mission) return oneLine(`⏰ MiniNet: your mission #${w.cond.mission} "${w.then}" is not finished yet (${hit.what}). Call mission_report to see where you stopped, then carry on — finish with mission_finish, or use ask_user if you need the owner. ${w.channel.fresh ? 'This is a new chat because MiniNet did not know your old one. ' : ''}(keep-going wake-up #${w.id})`);
     return oneLine(`${head} Your note to yourself: "${w.then}". ${w.channel.fresh ? 'This is a new chat because MiniNet did not know your old one — use the MiniNet connector to carry on. ' : ''}Carry on with the job now (wake-up #${w.id}).`);
   }
-  async function typeInChat(url, msg) {
-    const host = new URL(url).hostname;
-    const t = await shellReq('open', { url, background: true });
+  async function typeInChat(url, msg, recent) {
+    const host = new URL(url).hostname, R = recent && RECENT[host];
+    const t = await shellReq('open', { url: R ? R.list : url, background: true });
     const id = t.id;
     try {
       const { wc } = await tabWC(id);
       await waitLoad(wc, 30000);
+      if (R) {   // the newest conversation in the list = the chat the AI was just working in
+        let href = null;
+        for (let i = 0; i < 25 && !href; i++) { href = await js(wc, `(() => { const a = document.querySelector(${JSON.stringify(R.link)}); return a ? a.href : null; })()`).catch(() => null); if (!href) await sleep(1000); }
+        if (href) { await wc.loadURL(href).catch(() => {}); await waitLoad(wc, 30000); } else await wc.loadURL(url).catch(() => {});
+      }
       let box = null;
       for (let i = 0; i < 45 && !box; i++) { box = await js(wc, FIND_BOX).catch(() => null); if (!box) await sleep(1000); }
       if (!box) throw new Error(/login|signin|sign-in|auth/i.test(wc.getURL()) ? `the owner is not signed in to ${host} in MiniNet` : `could not find the message box on ${host}`);
@@ -140,10 +152,14 @@ function install(TOOLS, x) {
   }
   async function deliver(w) {
     const msg = w.message, c = w.channel;
-    if (c.kind === 'chat') { const r = await typeInChat(c.url, msg); return `wrote in the chat (${new URL(c.url).hostname}, tab ${r.tab})`; }
+    if (c.kind === 'chat') { const r = await typeInChat(c.url, msg, c.recent); return `wrote in the ${c.recent ? 'most recent ' : ''}chat (${new URL(c.url).hostname}, tab ${r.tab})`; }
     if (c.kind === 'codex') { await codexWake(msg); return 'resumed Codex'; }
     if (c.kind === 'orbit') { await orbitWake(msg); return 'wrote in the Orbit chat'; }
-    if (c.kind === 'helper') { const r = await startHelper({ task: (w.helperTask ? w.helperTask + '\n\n' : '') + 'UPDATE — ' + msg, brain: w.helperBrain || null, by: 'Wake-up #' + w.id }); return 'started ' + r.started + (w.helperBrain ? ' (' + w.helperBrain.provider + (w.helperBrain.model ? ':' + w.helperBrain.model : '') + ')' : ''); }
+    if (c.kind === 'helper') {
+      const task = `You were WOKEN UP by MiniNet. ${msg}\nThe waiting is OVER: do the note now ("${w.then}"). Do not call wake_me again for the same thing.` + (w.helperTask ? `\n\nOnly for background, your task before you rested was: ${w.helperTask}` : '');
+      const r = await startHelper({ task, brain: w.helperBrain || null, by: 'Wake-up #' + w.id });
+      return 'started ' + r.started + (w.helperBrain ? ' (' + w.helperBrain.provider + (w.helperBrain.model ? ':' + w.helperBrain.model : '') + ')' : '');
+    }
     throw new Error('no way to reach this AI');
   }
   async function fire(w, hit) {
@@ -162,9 +178,26 @@ function install(TOOLS, x) {
       if (w.status === 'wake_failed') notify({ type: 'wake', text: `Could not wake ${w.by}: ${e.message}` });
     }
   }
+  async function keepGoing() {
+    if (paused()) return;
+    for (const m of missions()) {
+      const act = activity(m.client), quiet = Date.now() - Math.max(act.last, m.lastStepAt || 0, m.startedAt);
+      if (act.busy || quiet < CONTINUE_AFTER) continue;                                                     // working, or waiting for the owner inside a tool
+      if (watches.some(w => w.by === m.client && ['watching', 'waking', 'retry'].includes(w.status))) continue;   // resting on purpose (wake_me)
+      const c = continued.get(m.id) || { n: 0, last: 0 };
+      if (c.n >= MAX_CONTINUES) { if (!c.told) { c.told = true; continued.set(m.id, c); notify({ type: 'wake', text: `${m.client}'s mission "${m.goal.slice(0, 60)}" stalled after ${MAX_CONTINUES} wake-ups — it needs you` }); } continue; }
+      if (Date.now() - c.last < CONTINUE_GAP) continue;
+      const channel = channelFor(m.client); if (channel.kind === 'inbox') continue;
+      c.n++; c.last = Date.now(); continued.set(m.id, c);
+      const w = { id: ++seq, by: m.client, t: Date.now(), cond: { mission: m.id }, tab: null, then: m.goal.slice(0, 300), channel, maxHours: 1, status: 'watching', since: eventSeq(), auto: true };
+      watches.push(w); save();
+      await fire(w, { what: `${m.proven} of ${m.total} checks proven${m.lastStep ? ', last step: ' + m.lastStep.slice(0, 80) : ''}; you stopped ${ago(quiet)} ago` });
+    }
+  }
   async function tick() {
     if (busy) return; busy = true;
     try {
+      await keepGoing().catch(() => {});
       for (const w of watches) {
         if (w.status === 'retry' && Date.now() >= w.retryAt) { await fire(w, { what: w.happened }); continue; }
         if (w.status !== 'watching') continue;
@@ -196,7 +229,11 @@ function install(TOOLS, x) {
       const w = { id: ++seq, by: who, t: Date.now(), cond: { [k]: k === 'done_loading' ? true : k === 'seconds' ? +a.seconds : String(a[k]) }, tab: PAGE_CONDS.includes(k) ? (a.tab != null ? +a.tab : null) : null,
         then: String(a.then).slice(0, 1500), channel, maxHours: Math.min(72, Math.max(0.05, +a.max_hours || 12)), status: 'watching', since: eventSeq() };
       if (PAGE_CONDS.includes(k) && w.tab == null) throw new Error('Say which tab to watch (tab).');
-      if (channel.kind === 'helper') { try { const i = await helperInfo(who); w.helperTask = i.task; w.helperBrain = i.brain || null; } catch {} }
+      if (channel.kind === 'helper') { try { const i = await helperInfo(who); w.helperTask = i.task; w.helperBrain = i.brain || null; w.parent = +((String(i.by || '').match(/^Wake-up #(\d+)/) || [])[1]) || null; } catch {} }
+      const parent = w.parent && watches.find(p => p.id === w.parent);
+      if (parent && norm(parent.then) === norm(w.then)) throw new Error(`You were already woken up for this. Do it now instead of waiting again: ${parent.then}`);
+      w.chain = parent ? (parent.chain || 0) + 1 : 0;
+      if (w.chain >= 5) throw new Error('This job has already been woken up 5 times in a row — finish it now or report what is blocking it.');
       // already true? then there is nothing to wait for
       const now = await met(w).catch(() => null);
       if (now && !now.odd && k !== 'seconds') return { content: [{ type: 'text', text: JSON.stringify({ already_done: true, what: now.what, note: 'It has already happened — carry on now, no wake-up needed.' }, null, 2) }] };
@@ -222,8 +259,10 @@ function install(TOOLS, x) {
   return {
     init(userData) { dir = path.join(userData, 'wake'); fs.mkdirSync(dir, { recursive: true }); load(); for (const w of watches) if (w.status === 'waking') w.status = 'retry'; clearInterval(timer); timer = setInterval(() => tick().catch(() => {}), TICK); },
     list: () => watches.slice(-50).reverse().map(view),
+    setHome(who, u) { const ok = aiChatUrl(u); if (ok) { homes[norm(who)] = ok; save(); } return !!ok; },
+    describeReach: who => 'MiniNet will wake you ' + describeChannel(channelFor(who)).replace(/^by /, 'by '),
     cancel: id => TOOLS.wake_cancel.run({ wake_up: id }, 'owner'),
-    _test: { tick, watches: () => watches, channelFor, message, typeInChat, aiChatUrl }
+    _test: { tick, watches: () => watches, channelFor, message, typeInChat, aiChatUrl, continued }
   };
 }
 module.exports = { install, aiChatUrl, AI_CHAT_HOSTS };
