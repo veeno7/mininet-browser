@@ -3,11 +3,61 @@ const { app, BrowserWindow, session, ipcMain, Menu, shell, clipboard, dialog, sa
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+
+/* ---------------- one data folder, however MiniNet is started ----------------
+   Windows gives programs started from inside a Store-packaged app (such as the Claude desktop app) a private copy
+   of AppData. So MiniNet started from there and MiniNet started by Windows at sign-in saw two different sets of
+   settings: the sign-in copy had no always-on link, other AI tokens and an older WhatsApp login. A folder in the
+   home folder, outside AppData, is the same for every way of starting, so MiniNet keeps everything there.
+   The first time, the newest old data is copied in (the old folders are left as they were). */
+const DATA = useOwnDataDir();
+function useOwnDataDir() {
+  if (process.platform !== 'win32') return { dir: null, notes: [] };
+  const dir = process.env.MININET_DATA || path.join(os.homedir(), 'MiniNet Browser Data');
+  const notes = [];
+  try {
+    if (!fs.existsSync(path.join(dir, 'Local State'))) {
+      const src = pickOldDataDir(notes);
+      if (src) { copyDataDir(src, dir); notes.push('copied MiniNet data from ' + src); }
+    }
+    fs.mkdirSync(dir, { recursive: true });
+    app.setPath('userData', dir);
+    return { dir, notes };
+  } catch (e) { notes.push('could not use ' + dir + ' (' + e.message + ') — using the old AppData folder'); return { dir: null, notes }; }
+}
+// every old MiniNet data folder: the normal AppData one plus private copies made for packaged apps
+function oldDataDirs() {
+  const out = [];
+  try { out.push(path.join(app.getPath('appData'), 'MiniNet Browser')); } catch {}
+  const pk = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Packages');
+  try { for (const p of fs.readdirSync(pk)) out.push(path.join(pk, p, 'LocalCache', 'Roaming', 'MiniNet Browser')); } catch {}
+  return out.filter(d => { try { return fs.existsSync(path.join(d, 'Local State')); } catch { return false; } });
+}
+// the copy that has the always-on link set up wins (newest link setup first); only then the one opened most recently.
+// (Every start touches "Local State", so a copy that was merely opened at sign-in must not beat the real one.)
+function pickOldDataDir(notes) {
+  const mt = f => { try { return fs.statSync(f).mtimeMs; } catch { return 0; } };
+  const key = d => [fs.existsSync(path.join(d, 'relay-key.bin')) ? 1 : 0, Math.max(mt(path.join(d, 'relay-key.bin')), mt(path.join(d, 'tunnel.json'))), mt(path.join(d, 'Local State'))];
+  const c = oldDataDirs().sort((a, b) => { const x = key(a), y = key(b); return (y[0] - x[0]) || (y[1] - x[1]) || (y[2] - x[2]); });
+  if (c.length > 1) notes.push('old data folders found: ' + c.join(' | '));
+  notes.from = c[0] || null;
+  return c[0] || null;
+}
+function copyDataDir(src, dst) {
+  const SKIP_COPY = new Set(['lockfile', 'SingletonLock', 'SingletonCookie', 'SingletonSocket', 'Cache', 'Code Cache', 'GPUCache', 'DawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache', 'GrShaderCache', 'ShaderCache', 'Crashpad']);
+  const tmp = dst + '.copying';
+  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
+  fs.cpSync(src, tmp, { recursive: true, force: true, filter: s => !SKIP_COPY.has(path.basename(s)) });
+  if (fs.existsSync(dst)) fs.renameSync(dst, dst + '.unused-' + Date.now());   // a half-made folder from before: keep it aside
+  fs.renameSync(tmp, dst);
+}
+
 // catch and log anything that goes wrong from the very first line (even while loading the rest of MiniNet)
 process.on('uncaughtException', e => startLog('ERROR ' + (e && e.stack || e)));
 process.on('unhandledRejection', e => startLog('ERROR (promise) ' + (e && e.stack || e)));
 const FROM_LOGIN = process.argv.includes('--from-login');
-startLog('launch' + (FROM_LOGIN ? ' (Windows sign-in)' : '') + ' pid ' + process.pid);
+startLog('launch' + (FROM_LOGIN ? ' (Windows sign-in)' : '') + ' pid ' + process.pid + ' data ' + (DATA.dir || 'AppData'));
+for (const n of DATA.notes) startLog(n);
 const agent = require('./agent');
 const ext = require('./extensions');
 
@@ -313,6 +363,8 @@ function writeBridge() {
   const src = fs.readFileSync(path.join(__dirname, 'mcp-bridge.js'), 'utf8')
     .replace('__CONFIG_PATH__', JSON.stringify(path.join(app.getPath('userData'), 'agent.json')));
   fs.writeFileSync(bridgePath(), src);
+  // AI apps set up earlier still start the bridge from the old folder: point those copies at the new settings too
+  if (DATA.dir) for (const d of oldDataDirs()) { const f = path.join(d, 'mcp-bridge.js'); try { if (fs.existsSync(f)) fs.writeFileSync(f, src); } catch {} }
 }
 function mcpStdioEntry() {
   return { command: process.execPath, args: [bridgePath()], env: { ELECTRON_RUN_AS_NODE: '1' } };
@@ -979,6 +1031,13 @@ app.whenReady().then(async () => {
   });
   startLog('AI control ready on port ' + agent.getConfig().port);
   if (tunnelConf().on) setTimeout(() => { tunnelLog('auto-start ' + tunnelConf().provider); tunnelStart(); }, 3000);   // reopen the connector link if it was on
+  else startLog('the always-on link is not switched on in this data folder (' + app.getPath('userData') + ')');
+  // watchdog: a link that is switched on must be running. If starting it failed (no internet yet at sign-in, a
+  // file not ready, anything), try again every 2 minutes instead of staying offline until someone restarts MiniNet.
+  setInterval(() => {
+    if (!tunnelConf().on || tunnel.proc) return;
+    tunnelLog('watchdog: link is on but not running — starting it again'); tunnelStart();
+  }, 120000);
   // after sleep or when power changes: reconnect the always-on link at once instead of waiting for its next ping
   powerMonitor.on('resume', () => { tunnelLog('woke from sleep'); const p = tunnel.proc; if (p && p.relay) p.relay.kick(); });
   powerMonitor.on('unlock-screen', () => { const p = tunnel.proc; if (p && p.relay) p.relay.kick(); });
