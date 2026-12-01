@@ -5,3 +5,7 @@ test/
 test*.js
 shots.js
 *.log
+
+# private notes: audit, research, plans (never publish)
+.agents/
+.DS_Store
