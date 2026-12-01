@@ -855,6 +855,17 @@ window.app.on('page-dialog', d => {
       if (inp) { inp.onkeydown = e => { if (e.key === 'Enter') ok(); }; setTimeout(() => { inp.focus(); inp.select(); }, 30); }
     }).then(v => window.app.pageDialogAnswer(d.id, v));
 });
+// one-time notices after an update (what changed and what to do)
+window.app.on('notice', n => {
+  card('notice-' + n.id, `
+    <div class="hd"><img src="icon.png"><b>${esc(n.title)}</b></div>
+    <div class="plan">${esc(n.text)}</div>
+    <div class="acts">${n.action ? `<button class="btn sun" data-a="go">${esc(n.action.label)}</button>` : ''}<button class="btn" data-a="ok">Got it</button></div>`,
+    (el, done) => {
+      const go = el.querySelector('[data-a=go]'); if (go) go.onclick = () => { done(true); if (n.action.panel) showPanel(n.action.panel); };
+      el.querySelector('[data-a=ok]').onclick = () => done(false);
+    });
+});
 window.app.on('page-dialog-cancel', ({ id }) => { const el = openCards.get('dlg' + id); if (el) { el.remove(); openCards.delete('dlg' + id); } });
 
 
