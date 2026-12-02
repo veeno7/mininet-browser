@@ -40,7 +40,7 @@ const ago = ms => ms < 90e3 ? Math.round(ms / 1000) + ' seconds' : ms < 5400e3 ?
 
 function install(TOOLS, x) {
   const { notify = () => {}, audit = () => {}, downloadsDir, events, eventSeq, startHelper, helperInfo, orbitWake,
-    missions = () => [], activity = () => ({ busy: 0, last: 0 }), paused = () => false, watchEvents = () => {} } = x;
+    missions = () => [], activity = () => ({ busy: 0, last: 0 }), paused = () => false, watchEvents = () => {}, callTool = null } = x;
   const continued = new Map();   // mission id -> { n, last }
   let dir = '', watches = [], seq = 0, homes = {}, busy = false, timer = null;
   const file = () => path.join(dir, 'wakeups.json');
@@ -87,7 +87,7 @@ function install(TOOLS, x) {
     if (k === 'email_from') return `a new email arrived${v ? ' from "' + v + '"' : ''}`;
     if (k === 'seconds') return `${v} seconds passed`;
     if (k === 'minutes') return `${v} minutes passed`;
-    if (k === 'at') return `it is ${new Date(w.atMs).toLocaleString()} (this computer's clock)`;
+    if (k === 'at') return `it is ${new Date(w.atMs || parseAt(v) || Date.now()).toLocaleString()} (this computer's clock)`;
     if (k === 'mission') return `your mission ${v} is not finished and you went quiet`;
     return 'the condition was met';
   }
@@ -137,7 +137,9 @@ function install(TOOLS, x) {
     const head = hit.timeout ? `⏰ MiniNet wake-up for ${w.by}: what you were waiting for did NOT happen within ${ago(late)} (${describeCond(w)} — not yet).`
       : `⏰ MiniNet wake-up for ${w.by}: ${hit.what}${w.tab != null ? ` in MiniNet tab ${w.tab}` : ''} (${ago(late)} after you asked me to watch).`;
     if (w.cond.mission) return oneLine(`⏰ MiniNet: your mission #${w.cond.mission} "${w.then}" is not finished yet (${hit.what}). ${from}Call mission_report to see where you stopped (your checkpoint), then carry on with the MiniNet tools — finish with mission_finish, or use ask_user if you need the owner. ${marker(w)}`);
-    return oneLine(`${head} ${from}Your note to yourself: "${w.then}". Carry on with the job now, using the MiniNet tools. ${marker(w)}`);
+    const did = w.do ? ' What MiniNet did while you rested: ' + w.results.map(r => `${r.n}. ${r.step} → ${r.error ? 'FAILED: ' + r.error : r.result || 'done'}`).join(' | ') + (w.step < w.do.length ? ` | (steps ${w.step + 1}–${w.do.length} were not done)` : '') + '.' : '';
+    if (hit.job) return oneLine(`⏰ MiniNet wake-up for ${w.by}: ${hit.what} (${ago(late)} after you handed it over).${did} ${from}Your note to yourself: "${w.then}". Carry on now, using the MiniNet tools. ${marker(w)}`).slice(0, 6000);
+    return oneLine(`${head}${did} ${from}Your note to yourself: "${w.then}". Carry on with the job now, using the MiniNet tools. ${marker(w)}`).slice(0, 6000);
   }
   async function deliver(w) {
     const msg = w.message, c = w.channel;
@@ -196,6 +198,114 @@ function install(TOOLS, x) {
       if (w.status === 'wake_failed') notify({ type: 'wake', text: `Could not wake ${w.by}: ${e.message}` });
     }
   }
+  /* ---------- "do this while I rest": MiniNet carries out the AI's steps itself, then wakes it ---------- */
+  // Each step is { tool: "<MiniNet tool>", ...its arguments } | { wait: { <one or more wake conditions>, tab } }
+  //   | { helper: "<task for MiniNet's own helper AI>", brain } | { wake_me: "<why>" } (a hook: stop here and wake me).
+  // Steps run through MiniNet's normal tool path (same permissions, same tab rules, recorded like the AI's own calls).
+  const NOT_IN_STEPS = new Set(['wake_me', 'wake_cancel', 'wake_list', 'mission_start', 'mission_finish', 'mission_verify', 'mission_note', 'mission_report', 'start_helper', 'stop_helper', 'check_helpers', 'request_permission', 'ask_user', 'save_skill', 'rollback_skill', 'save_extension', 'delete_extension', 'toggle_extension']);
+  const clipText = (t, n) => { t = String(t || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '…' : t; };
+  const resultText = r => (r && r.content || []).filter(c => c.type === 'text').map(c => c.text).join('\n');
+  function stepLabel(st) {
+    if (st.kind === 'tool') { const a = st.args || {}, bits = ['text', 'url', 'ref', 'selector', 'find', 'name', 'key'].filter(k => a[k] != null).map(k => `${k}: ${clipText(a[k], 40)}`); return st.tool + (a.tab != null ? ' (tab ' + a.tab + (bits.length ? ', ' : '') : bits.length ? ' (' : '') + bits.join(', ') + (a.tab != null || bits.length ? ')' : ''); }
+    if (st.kind === 'wait') return 'wait until ' + Object.entries(st.cond).map(([k, v]) => describeOne(k, v, st)).join(' or ');
+    if (st.kind === 'helper') return 'helper: ' + clipText(st.task, 60);
+    return 'wake me here: ' + clipText(st.note, 60);
+  }
+  function checkSteps(list) {
+    if (!Array.isArray(list) || !list.length) throw new Error('do must be a list of steps.');
+    if (list.length > 40) throw new Error('At most 40 steps.');
+    let opened = false;   // after an open_tab step, steps without a tab (or with tab "last") work in the tab it opened
+    return list.map((x, i) => {
+      const n = i + 1;
+      if (!x || typeof x !== 'object') throw new Error(`Step ${n} must be an object.`);
+      if (x.tool != null) {
+        const name = String(x.tool);
+        if (!TOOLS[name]) throw new Error(`Step ${n}: there is no MiniNet tool "${name}".`);
+        if (NOT_IN_STEPS.has(name)) throw new Error(`Step ${n}: ${name} cannot be a step (use a "helper" step or a "wake_me" step instead).`);
+        const args = { ...(x.args || {}) }; for (const [k, v] of Object.entries(x)) if (!['tool', 'args'].includes(k)) args[k] = v;
+        if (args.tab === 'last' && !opened) throw new Error(`Step ${n}: tab "last" means the tab an earlier open_tab step opened — there is none before it.`);
+        if (name === 'open_tab') opened = true;
+        return { kind: 'tool', tool: name, args };
+      }
+      if (x.wait != null) {
+        const c = {}, src = x.wait || {};
+        for (const k of ALL_CONDS) if (src[k] != null && src[k] !== false) c[k] = k === 'done_loading' ? true : ['seconds', 'minutes'].includes(k) ? +src[k] : String(src[k]);
+        if (!Object.keys(c).length) throw new Error(`Step ${n}: wait needs one or more of ${ALL_CONDS.join(', ')}.`);
+        const tab = src.tab === 'last' || (src.tab == null && opened) ? 'last' : src.tab != null ? +src.tab : null;
+        if (tab === 'last' && !opened) throw new Error(`Step ${n}: tab "last" means the tab an earlier open_tab step opened — there is none before it.`);
+        if (Object.keys(c).some(k => PAGE_CONDS.includes(k)) && tab == null) throw new Error(`Step ${n}: say which tab to watch (wait.tab).`);
+        if (c.at != null && !parseAt(c.at)) throw new Error(`Step ${n}: at must be a clock time like "21:30" or a date-time.`);
+        return { kind: 'wait', cond: c, tab };
+      }
+      if (x.helper != null) return { kind: 'helper', task: String(x.helper).slice(0, 4000), brain: x.brain ? String(x.brain) : null, url: x.url ? String(x.url) : null };
+      if (x.wake_me != null) return { kind: 'hook', note: String(x.wake_me).slice(0, 500) };
+      throw new Error(`Step ${n} needs "tool", "wait", "helper" or "wake_me".`);
+    });
+  }
+  async function waitStep(w, st) {
+    const s = { t: Date.now(), tab: st.tab === 'last' ? w.lastTab : st.tab, since: eventSeq(), cond: st.cond };
+    if (st.cond.at != null) s.atMs = parseAt(st.cond.at);
+    if (st.cond.whatsapp_from != null || st.cond.email_from != null) watchEvents();
+    if (st.cond.changes != null) s.baseline = hashText(await pageText(s));
+    const until = w.t + w.maxHours * 3600e3;
+    while (w.status === 'working') {
+      for (const [k, v] of Object.entries(st.cond)) { const hit = await metOne(s, k, v).catch(() => null); if (hit) { if (hit.odd) throw new Error(hit.what); return hit.what; } }
+      if (Date.now() > until) throw new Error(`it did not happen within ${w.maxHours} hours`);
+      await new Promise(r => setTimeout(r, TICK));
+    }
+    throw new Error('cancelled');
+  }
+  async function helperStep(w, st) {
+    const r = JSON.parse(resultText(await callTool('start_helper', { task: st.task, ...(st.brain ? { brain: st.brain } : {}), ...(st.url ? { url: st.url } : {}) }, w.by)));
+    const name = r.started, until = w.t + w.maxHours * 3600e3;
+    while (w.status === 'working') {
+      await new Promise(z => setTimeout(z, 5000));
+      let list = []; try { list = JSON.parse(resultText(await callTool('check_helpers', {}, w.by))); } catch {}
+      const h = Array.isArray(list) && list.find(x => x.name === name);
+      if (h && h.status !== 'running') { if (h.status !== 'done') throw new Error(`${name} ${h.status}${h.error ? ': ' + h.error : ''}`); return `${name} finished: ${h.report}`; }
+      if (Date.now() > until) throw new Error(`${name} did not finish within ${w.maxHours} hours`);
+    }
+    throw new Error('cancelled');
+  }
+  const jobs = new Set();
+  async function runJob(w) {
+    if (jobs.has(w.id) || !callTool) return; jobs.add(w.id);
+    const done = (what, extra = {}) => { w.status = 'watching'; save(); return fire(w, { what, job: true, ...extra }); };
+    try {
+      while (w.status === 'working' && w.step < w.do.length) {
+        const st = w.do[w.step], n = w.step + 1;
+        if (w.inStep === w.step && w.resumed && st.kind === 'tool') {   // MiniNet stopped in the middle of this step: never do it twice
+          w.results.push({ n, step: stepLabel(st), error: 'MiniNet restarted while doing this step; it was not repeated' }); save();
+          return await done(`MiniNet restarted while doing step ${n} of ${w.do.length} (${stepLabel(st)}) — it was not repeated, check the page`, { failed: true });
+        }
+        w.inStep = w.step; w.resumed = false; save();
+        if (st.kind === 'hook') { w.results.push({ n, step: stepLabel(st), result: 'stopped here, as you asked' }); w.step++; save(); return await done(`MiniNet reached the point where you asked to be woken (step ${n} of ${w.do.length}): ${st.note}`); }
+        let out;
+        try {
+          if (st.kind === 'tool') {
+            const args = { ...st.args }; if (args.tab === 'last' || (args.tab == null && w.lastTab != null && st.tool !== 'open_tab')) args.tab = w.lastTab;
+            const r = await callTool(st.tool, args, w.by); out = resultText(r); if (r && r.isError) throw new Error(out);
+            if (st.tool === 'open_tab') { try { w.lastTab = JSON.parse(out.split('\nNote:')[0]).opened; } catch {} }
+          }
+          else if (st.kind === 'wait') out = await waitStep(w, st);
+          else out = await helperStep(w, st);
+        } catch (e) {
+          if (w.status !== 'working') return;   // cancelled
+          w.results.push({ n, step: stepLabel(st), error: clipText(e.message, 400) }); w.step++; save();
+          return await done(`step ${n} of ${w.do.length} did not work — ${stepLabel(st)}: ${clipText(e.message, 200)}`, { failed: true });
+        }
+        w.results.push({ n, step: stepLabel(st), result: clipText(out, st.tool === 'read_text' || st.kind === 'helper' ? 1500 : 300) }); w.step++; save();
+      }
+      if (w.status !== 'working') return;
+      if (Object.keys(w.cond).length) {   // after the steps, wait for what the AI asked for, then wake it
+        w.status = 'watching'; w.t = Date.now(); w.since = eventSeq();
+        if (w.cond.changes != null) { try { w.baseline = hashText(await pageText(w)); } catch {} }
+        save(); return;
+      }
+      await done(`MiniNet did all ${w.do.length} steps you gave it`);
+    } finally { jobs.delete(w.id); }
+  }
+
   async function keepGoing() {
     if (paused()) return;
     for (const m of missions()) {
@@ -203,7 +313,7 @@ function install(TOOLS, x) {
       const channel = m.home && m.home.app ? { kind: 'desktop', home: m.home } : channelFor(m.client), onDesk = channel.kind === 'desktop';
       const after = m.nudgeAfter ? m.nudgeAfter * 1000 : onDesk ? DESK_CONTINUE_AFTER : CONTINUE_AFTER;
       if (act.busy || quiet < after) continue;                                                              // working, or waiting for the owner inside a tool
-      if (watches.some(w => w.by === m.client && ['watching', 'waking', 'retry'].includes(w.status))) continue;   // resting on purpose (wake_me), or being woken
+      if (watches.some(w => w.by === m.client && ['watching', 'working', 'waking', 'retry'].includes(w.status))) continue;   // resting on purpose (wake_me / a job MiniNet is doing for it), or being woken
       const c = continued.get(m.id) || { n: 0, last: 0 };
       if (c.n >= MAX_CONTINUES) { if (!c.told) { c.told = true; continued.set(m.id, c); notify({ type: 'wake', text: `${m.client}'s mission "${m.goal.slice(0, 60)}" stalled after ${MAX_CONTINUES} wake-ups — it needs you` }); } continue; }
       if (Date.now() - c.last < Math.max(after, onDesk ? 60e3 : CONTINUE_GAP)) continue;
@@ -220,6 +330,7 @@ function install(TOOLS, x) {
       await keepGoing().catch(() => {});
       for (const w of watches) {
         if (w.status === 'retry' && Date.now() >= w.retryAt) { await fire(w, { what: w.happened }); continue; }
+        if (w.status === 'working') { if (!jobs.has(w.id)) runJob(w).catch(() => {}); continue; }   // MiniNet doing the AI's steps
         if (w.status !== 'watching') continue;
         if (Date.now() > w.t + w.maxHours * 3600e3) { await fire(w, { timeout: true }); continue; }
         const hit = await met(w).catch(() => null);
@@ -230,21 +341,23 @@ function install(TOOLS, x) {
 
   /* ---------- tools ---------- */
   const view = w => ({ wake_up: w.id, for: w.by, waiting_for: describeCond(w), ...(w.tab != null ? { tab: w.tab } : {}), then: w.then, status: w.status, wake_by: describeChannel(w.channel),
-    asked: new Date(w.t).toISOString(), ...(w.happened ? { happened: w.happened } : {}), ...(w.wokeAt ? { woke: new Date(w.wokeAt).toISOString(), how: w.how } : {}),
+    asked: new Date(w.t).toISOString(), ...(w.do ? { steps: w.do.map((st, i) => `${i + 1}. ${stepLabel(st)}${i < w.results.length ? ' → ' + (w.results[i].error ? 'FAILED: ' + w.results[i].error : clipText(w.results[i].result || 'done', 160)) : w.status === 'working' && i === w.step ? ' (doing it now)' : ''}`) } : {}), ...(w.happened ? { happened: w.happened } : {}), ...(w.wokeAt ? { woke: new Date(w.wokeAt).toISOString(), how: w.how } : {}),
     ...(w.answer ? { answer: w.answer, ...(w.reply ? { reply: w.reply.slice(0, 600) } : {}), ...(w.usedMiniNetAgain ? { used_mininet_again: w.usedMiniNetAgain } : {}) } : {}),
     ...(w.status === 'retry' && w.waitingOn ? { waiting_on: w.waitingOn } : {}), ...(w.lastError && w.status !== 'woke' ? { problem: w.lastError } : {}) });
   TOOLS.wake_me = {
     level: 'browser',
-    description: 'Rest instead of waiting — waiting costs tokens, resting costs nothing. When something takes a while (a video or image generating, an upload or download, a page that is slow, a reply you need on WhatsApp, email or a website, a job running by itself), tell MiniNet what to wait for and what you will do next, then STOP your turn. MiniNet watches by itself and WAKES YOU the moment it happens, however long that takes: if you are in the Claude Desktop or Codex Desktop app on this computer, it opens your same conversation and writes the wake-up there (never a website, never a new conversation); MiniNet\'s own helpers are started again. MiniNet finds your conversation by itself. Wait for one or more of these (whichever happens first wakes you): text (appears on the page), gone (text disappears, e.g. "Generating"), changes (the page — or the part at this CSS selector — changes, e.g. a new reply in a chat: "" for the whole page), url_contains, title_contains, selector, done_loading, download (part of the file name, or "" for any new download), whatsapp_from (chat name, or "" for any), email_from (sender, or "" for any), seconds, minutes, at (a clock time like "21:30", or a date-time). Page conditions need tab. then = what you will do when woken (it is written into the wake-up so you can carry on).',
+    description: 'Rest instead of waiting — waiting costs tokens, resting costs nothing. When something takes a while (a video or image generating, an upload or download, a page that is slow, a reply you need on WhatsApp, email or a website, a job running by itself), tell MiniNet what to wait for and what you will do next, then STOP your turn. MiniNet watches by itself and WAKES YOU the moment it happens, however long that takes: if you are in the Claude Desktop or Codex Desktop app on this computer, it opens your same conversation and writes the wake-up there (never a website, never a new conversation); MiniNet\'s own helpers are started again. MiniNet finds your conversation by itself. Wait for one or more of these (whichever happens first wakes you): text (appears on the page), gone (text disappears, e.g. "Generating"), changes (the page — or the part at this CSS selector — changes, e.g. a new reply in a chat: "" for the whole page), url_contains, title_contains, selector, done_loading, download (part of the file name, or "" for any new download), whatsapp_from (chat name, or "" for any), email_from (sender, or "" for any), seconds, minutes, at (a clock time like "21:30", or a date-time). Page conditions need tab. You can also hand MiniNet the boring part: do = steps it carries out by itself while you rest (click, wait for the video, download, read the result, run a helper AI…); it wakes you when they are done, when one fails, or at a wake_me step (a hook). then = what you will do when woken (it is written into the wake-up so you can carry on).',
     schema: { text: { type: 'string' }, gone: { type: 'string' }, url_contains: { type: 'string' }, title_contains: { type: 'string' }, selector: { type: 'string' }, done_loading: { type: 'boolean' },
       changes: { type: 'string', description: 'Wake me when the page changes ("") or the part of it at this CSS selector changes.' },
       download: { type: 'string' }, whatsapp_from: { type: 'string' }, email_from: { type: 'string' }, seconds: { type: 'integer' }, minutes: { type: 'number' },
       at: { type: 'string', description: 'A clock time ("21:30", this computer\'s clock) or a date-time ("2026-12-02T09:00+01:00").' },
+      do: { type: 'array', items: { type: 'object' }, description: 'Steps MiniNet does BY ITSELF while you rest, then it wakes you with the results (or at once if a step fails). Each step: {"tool":"click","tab":5,"text":"Generate"} (any MiniNet tool with its arguments) · {"wait":{"gone":"Generating","tab":5}} (any of the wait conditions) · {"helper":"task for MiniNet\'s own helper AI","brain":"ollama"} (it does the work, you get its report) · {"wake_me":"why"} (a hook: stop here and wake me).' },
       then: { type: 'string', description: 'What you will do when woken up.' }, chat_url: { type: 'string', description: 'Only if MiniNet says it cannot find your conversation: its desktop-app link — claude://claude.ai/chat/<id> (Claude Desktop) or codex://threads/<thread id> (Codex Desktop).' }, max_hours: { type: 'number', description: 'Wake me anyway after this long (default 12, max 72).' }, tab: { type: 'integer' } },
     required: ['then'],
     run: async (a, who) => {
       const given = ALL_CONDS.filter(k => a[k] != null && a[k] !== false);
-      if (!given.length) throw new Error('Say what to wait for — one or more of: ' + ALL_CONDS.join(', ') + '. With several, whichever happens first wakes you.');
+      const steps = a.do != null ? checkSteps(typeof a.do === 'string' ? (() => { try { return JSON.parse(a.do); } catch { throw new Error('do must be a list of steps.'); } })() : a.do) : null;
+      if (!given.length && !steps) throw new Error('Say what to wait for — one or more of: ' + ALL_CONDS.join(', ') + ' (whichever happens first wakes you) — or give MiniNet steps to do while you rest (do).');
       const cond = {};
       for (const k of given) cond[k] = k === 'done_loading' ? true : ['seconds', 'minutes'].includes(k) ? +a[k] : String(a[k]);
       if (cond.seconds != null && !(cond.seconds > 0)) throw new Error('seconds must be more than 0.');
@@ -253,8 +366,9 @@ function install(TOOLS, x) {
       const w = { id: ++seq, by: who, t: Date.now(), cond, tab: pageWait ? (a.tab != null ? +a.tab : null) : null,
         then: String(a.then).slice(0, 1500), channel: null, maxHours: Math.min(72, Math.max(0.05, +a.max_hours || 12)), status: 'watching', since: eventSeq() };
       if (pageWait && w.tab == null) { seq--; throw new Error('Say which tab to watch (tab).'); }
+      if (steps) { w.do = steps; w.step = 0; w.results = []; w.status = 'working'; if (!a.max_hours) w.maxHours = 24; }
       if (cond.at != null) { w.atMs = parseAt(cond.at); if (!w.atMs) { seq--; throw new Error('at must be a clock time like "21:30" or a date-time like "2026-12-02T09:00".'); } if (w.atMs > w.t + 72 * 3600e3) { seq--; throw new Error('at must be within the next 72 hours.'); } w.maxHours = Math.max(w.maxHours, (w.atMs - w.t) / 3600e3 + 0.1); }
-      if (cond.changes != null) { try { w.baseline = hashText(await pageText(w)); } catch (e) { seq--; throw new Error('Cannot read that ' + (cond.changes ? 'part of the page (' + cond.changes + ')' : 'page') + ': ' + e.message); } }
+      if (cond.changes != null && !steps) { try { w.baseline = hashText(await pageText(w)); } catch (e) { seq--; throw new Error('Cannot read that ' + (cond.changes ? 'part of the page (' + cond.changes + ')' : 'page') + ': ' + e.message); } }
       if (cond.whatsapp_from != null || cond.email_from != null) watchEvents();   // start MiniNet's WhatsApp / Gmail watcher
       // where do you live? Claude Desktop / Codex Desktop: find your exact conversation now (an error here means nothing is scheduled)
       let found = null;
@@ -267,12 +381,13 @@ function install(TOOLS, x) {
       w.chain = parent ? (parent.chain || 0) + 1 : 0;
       if (w.chain >= 5) throw new Error('This job has already been woken up 5 times in a row — finish it now or report what is blocking it.');
       // already true? then there is nothing to wait for
-      const now = await met(w).catch(() => null);
+      const now = steps ? null : await met(w).catch(() => null);
       if (now && !now.odd) return { content: [{ type: 'text', text: JSON.stringify({ already_done: true, what: now.what, note: 'It has already happened — carry on now, no wake-up needed.' }, null, 2) }] };
       watches.push(w); save();
       audit('wake', 'watch', `#${w.id} for ${who}: wait until ${describeCond(w)}; wake ${w.channel.kind}${w.channel.home ? ' ' + w.channel.home.link : ''}`);
-      notify({ type: 'wake', text: `Watching for ${who}: ${describeCond(w)}` });
-      return { content: [{ type: 'text', text: JSON.stringify({ watching: w.id, waiting_for: describeCond(w), wake_by: describeChannel(w.channel), ...(found ? { your_conversation: { app: desk.LABEL[found.home.app], title: found.home.title, link: found.home.link, found_by: found.how } } : {}),
+      notify({ type: 'wake', text: steps ? `${who} handed MiniNet ${steps.length} steps to do while it rests` : `Watching for ${who}: ${describeCond(w)}` });
+      if (steps) setTimeout(() => runJob(w).catch(() => {}), 50);
+      return { content: [{ type: 'text', text: JSON.stringify({ watching: w.id, ...(steps ? { mininet_will_do: steps.map((st, i) => `${i + 1}. ${stepLabel(st)}`), then_wake_you: Object.keys(cond).length ? 'after the steps, when ' + describeCond(w) : 'when the steps are done, one fails, or a wake_me step is reached' } : { waiting_for: describeCond(w) }), wake_by: describeChannel(w.channel), ...(found ? { your_conversation: { app: desk.LABEL[found.home.app], title: found.home.title, link: found.home.link, found_by: found.how } } : {}),
         wake_anyway_after_hours: w.maxHours, note: 'You can stop now — do not keep checking. MiniNet will wake you when it happens.' }, null, 2) }] };
     }
   };
@@ -286,13 +401,13 @@ function install(TOOLS, x) {
     level: 'browser',
     description: 'Stop a wake-up you asked for (MiniNet stops watching).',
     schema: { wake_up: { type: 'integer' } }, required: ['wake_up'],
-    run: async (a, who) => { const w = watches.find(x => x.id === +a.wake_up); if (!w) throw new Error('No wake-up #' + a.wake_up); if (w.by !== who && who !== 'owner') throw new Error('That wake-up belongs to ' + w.by + '.'); if (['watching', 'retry'].includes(w.status)) { w.status = 'cancelled'; save(); } return { content: [{ type: 'text', text: JSON.stringify(view(w)) }] }; }
+    run: async (a, who) => { const w = watches.find(x => x.id === +a.wake_up); if (!w) throw new Error('No wake-up #' + a.wake_up); if (w.by !== who && who !== 'owner') throw new Error('That wake-up belongs to ' + w.by + '.'); if (['watching', 'working', 'retry'].includes(w.status)) { w.status = 'cancelled'; save(); } return { content: [{ type: 'text', text: JSON.stringify(view(w)) }] }; }
   };
 
   return {
     init(userData) {
       dir = path.join(userData, 'wake'); fs.mkdirSync(dir, { recursive: true }); desk.setDir(dir); load();
-      for (const w of watches) { if (w.status === 'waking') { w.status = 'retry'; w.retryAt = Date.now() + 10e3; } if (w.answer === 'waiting') w.answer = 'unknown'; }
+      for (const w of watches) { if (w.status === 'waking') { w.status = 'retry'; w.retryAt = Date.now() + 10e3; } if (w.answer === 'waiting') w.answer = 'unknown'; if (w.status === 'working') w.resumed = true; }
       if (watches.some(w => w.status === 'watching' && w.cond && (w.cond.whatsapp_from != null || w.cond.email_from != null))) setTimeout(() => { try { watchEvents(); } catch {} }, 15e3);
       clearInterval(timer); timer = setInterval(() => tick().catch(() => {}), TICK);
     },

@@ -146,6 +146,26 @@ app.whenReady().then(async () => {
     biz.pushEvent({ type: 'email', gmail: 'me', from: 'hello@tflow.ng', name: 'Tflow Studio', subject: 'Invoice', preview: '' });
     ok('email_from: matched by the sender name too', !!(await until(async () => byId(idE).status === 'woke', 15000)), JSON.stringify(byId(idE)));
 
+    // 7c) hand MiniNet the boring part: it does the steps by itself while the AI rests, then wakes it with the results
+    r = await call('wake_me', { do: [{ tool: 'open_tab', url: 'http://127.0.0.1:8898/flow.html' }, { wait: { gone: 'Generating' } }, { tool: 'read_text', find: 'ready' }], then: 'put the video in CapCut' });
+    ok('do: steps are accepted and listed back', !r.err && r.data.mininet_will_do && r.data.mininet_will_do.length === 3 && /wait until "Generating" disappeared/.test(r.data.mininet_will_do[1]), r.t);
+    const idJ = r.data.watching;
+    const j = await until(async () => sent.find(x => x.text.includes('#' + idJ + ',')), 30000);
+    ok('do: MiniNet does the steps itself, then wakes the AI with what it found', j && /did all 3 steps/.test(j.text) && /Your video is ready/.test(j.text) && /2\. wait until/.test(j.text), j && j.text);
+    ok('do: wake_list shows each step and its result', (await call('wake_list')).data.find(x => x.wake_up === idJ).steps.every(x => / → /.test(x)));
+    r = await call('wake_me', { do: [{ tool: 'read_text', tab: chat }, { tool: 'click', tab: chat, text: 'Publish now' }, { tool: 'read_text', tab: chat }], then: 'see what went wrong' });
+    const idF = r.data.watching;
+    const f = await until(async () => sent.find(x => x.text.includes('#' + idF + ',')), 40000);
+    ok('do: a step that fails wakes the AI at once, saying which step and why; later steps are not done', f && /step 2 of 3 did not work/.test(f.text) && /steps 3–3 were not done/.test(f.text), f && f.text);
+    r = await call('wake_me', { do: [{ tool: 'read_text', tab: chat, find: 'refund' }, { wake_me: 'check the reply before I answer the customer' }, { tool: 'click', tab: chat, text: 'Send' }], then: 'answer the customer' });
+    const idH = r.data.watching;
+    const hk = await until(async () => sent.find(x => x.text.includes('#' + idH + ',')), 30000);
+    ok('do: a wake_me step is a hook — MiniNet stops there and wakes the AI', hk && /reached the point where you asked to be woken \(step 2 of 3\)/.test(hk.text) && /refund is approved/.test(hk.text) && /steps 3–3 were not done/.test(hk.text), hk && hk.text);
+    r = await call('wake_me', { do: [{ tool: 'wake_me', seconds: 5 }], then: 'x' });
+    ok('do: wake_me / missions / ask_user cannot be steps', r.err && /cannot be a step/.test(r.t), r.t);
+    r = await call('wake_me', { do: [{ tool: 'teleport' }], then: 'x' });
+    ok('do: an unknown tool is refused before anything runs', r.err && /no MiniNet tool "teleport"/.test(r.t), r.t);
+
     r = await call('mission_start', { goal: 'Make the promo video', success_criteria: ['The video is in Downloads'], nudge_after_seconds: 30 });
     r.data = r.data || {};
     ok('mission_start binds the mission to the AI\'s conversation', /Claude Desktop app/.test(r.data.keep_going) && finds[finds.length - 1].key === 'Make the promo video', r.t);
