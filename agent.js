@@ -302,7 +302,7 @@ const TOOLS = {
         if (t == null) throw new Error('Nothing matches that selector');
       } else {
         const parts = [];
-        for (const f of framesOf(wc)) { const x = await fjs(f, 'document.body ? document.body.innerText : ""').catch(() => ''); if (x && x.trim()) parts.push((f.parent ? '\n--- embedded frame ---\n' : '') + x); }
+        for (const f of framesOf(wc)) { const x = await fjs(f, 'document.body && (window.top === window || window.innerWidth > 0) ? document.body.innerText : ""').catch(() => ''); if (x && x.trim()) parts.push((f.parent ? '\n--- embedded frame ---\n' : '') + x); }
         t = parts.join('\n');
       }
       if (a.find) {
