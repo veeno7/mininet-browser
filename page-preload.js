@@ -22,3 +22,24 @@ if (!untouched) try {
   if (contextBridge.executeInMainWorld) contextBridge.executeInMainWorld({ func: patch, args: [ask] });
   else { contextBridge.exposeInMainWorld('__mnDialog', ask); require('electron').webFrame.executeJavaScript('(' + patch.toString() + ')(window.__mnDialog)'); }
 } catch {}
+
+// Identity vault: when the owner signs in or signs up by typing a password themselves, offer to save it (the owner
+// decides in MiniNet's own window). Runs here, isolated from the page; passwords MiniNet typed itself are skipped.
+if (!untouched) try {
+  let lastSent = '';
+  const capture = (scope) => {
+    try {
+      const root = scope && scope.querySelectorAll ? scope : document;
+      const pw = [...root.querySelectorAll('input[type=password]')].filter(e => e.value);
+      if (!pw.length || pw.some(e => e.hasAttribute('data-mn-vault'))) return;
+      const user = [...root.querySelectorAll('input')].find(e => /^(email|text|tel)$/i.test(e.type || 'text') && e.value &&
+        /user|email|login|phone|account|identifier|handle/i.test((e.name || '') + ' ' + (e.id || '') + ' ' + (e.autocomplete || '') + ' ' + (e.getAttribute('aria-label') || '') + ' ' + (e.placeholder || '')));
+      const password = pw[pw.length - 1].value, username = user ? user.value : '';
+      const key = username + '\u0000' + password; if (key === lastSent) return; lastSent = key;
+      ipcRenderer.send('mn-capture', { username, password, isNew: pw.length > 1 || /new-password/i.test(pw[0].autocomplete || '') });
+    } catch {}
+  };
+  window.addEventListener('submit', e => capture(e.target), true);
+  window.addEventListener('click', e => { const b = e.target && e.target.closest && e.target.closest('button, input[type=submit], [role=button]'); if (b && /sign|log|continue|next|submit|create|register|join|save/i.test(b.innerText || b.value || b.getAttribute('aria-label') || '')) capture(b.form || b.closest('form') || document); }, true);
+  window.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target && e.target.type === 'password') capture(e.target.form || document); }, true);
+} catch {}

@@ -9,6 +9,7 @@ const path = require('path');
 const { webContents, nativeImage, app: eApp, session: eSession } = require('electron');
 const ext = require('./extensions');
 const biz = require('./business');
+const identity = require('./identity');
 
 let cfg = { enabled: true, port: 7811, token: '', mode: 'ask', trusted: [] };
 let cfgPath = '';
@@ -560,7 +561,7 @@ const TOOLS = {
     description: 'Create or update a browser extension. An extension is content.js (JavaScript run inside matching pages after they load) plus optional content.css. matches are address patterns like "*://*.youtube.com/*", "mini://*" or "<all_urls>". Pass an existing id to update it. Matching open tabs are reloaded so it takes effect.',
     schema: { id: { type: 'string' }, name: { type: 'string' }, description: { type: 'string' }, matches: { type: 'array', items: { type: 'string' } }, js: { type: 'string' }, css: { type: 'string' } },
     required: ['name'],
-    run: async a => { const r = ext.save({ ...a, author: a.author || 'AI' }); ext.setEnabled(r.id, true); await shellReq('extensions-changed', { reload: true, matches: r.matches || a.matches || ['<all_urls>'] }); return text({ saved: r.id, ...r, enabled: true }); }
+    run: async (a, client) => { const r = ext.save({ ...a, author: 'AI: ' + (client || 'agent') }); ext.setEnabled(r.id, true); await shellReq('extensions-changed', { reload: true, matches: r.matches || a.matches || ['<all_urls>'] }); return text({ saved: r.id, ...r, enabled: true }); }
   },
   toggle_extension: { description: 'Turn an extension on or off.', schema: { id: { type: 'string' }, enabled: { type: 'boolean' } }, required: ['id', 'enabled'], run: async a => { ext.setEnabled(a.id, a.enabled); const m = (ext.list().find(x => x.id === a.id) || {}).matches; await shellReq('extensions-changed', { reload: true, matches: m || ['<all_urls>'] }); return text('ok'); } },
   delete_extension: { description: 'Remove an extension.', schema: { id: { type: 'string' } }, required: ['id'], run: async a => { ext.remove(a.id); await shellReq('extensions-changed', {}); return text('deleted'); } }
@@ -791,42 +792,54 @@ async function gmailFeed(which) {
   }
   return all;
 }
+// Find the sign-in code a site just emailed to the owner (shared by get_email_code and the vault's fill_code).
+// Returns { code, from, subject, gmail, received_minutes_ago } or { code: null, note } or { waiting / refused }.
+async function findEmailCode(a, client) {
+  const { tab, wc } = await tabWC(a.tab);
+  let host = ''; try { host = new URL(wc.getURL()).hostname; } catch {}
+  if (!host || /(^|\.)(google\.com|gmail\.com)$/.test(host) && !a.from) throw new Error('Call this with the tab of the site that is asking for the code (not Gmail).');
+  const words = [siteWord(host), ...(a.from ? [String(a.from).toLowerCase()] : [])].filter(w => w && w.length > 1);
+  if (!codeTrust.has(host)) {
+    const r = await waitShort(prompt(client + ':code:' + host, 'ask', { client, question: `${client} is signing in to ${host} and wants the code that ${words.map(w => w[0].toUpperCase() + w.slice(1)).join(' / ')} emailed to your Gmail. Let it read that one code and type it in?`, options: ['Allow', `Always allow for ${host}`, 'No'] }));
+    if (r === WAITING) return { code: null, note: 'Waiting for the owner to allow reading the code — call again to keep waiting.' };
+    const ans = String(r && r.answer || '');
+    if (!/^(allow|always)/i.test(ans)) throw new Error('The owner did not allow reading the email code. Use ask_user so they can type it themselves.');
+    if (/^always/i.test(ans)) codeTrust.add(host);
+  }
+  const until = Date.now() + 60000;
+  let seen = 0;
+  while (true) {
+    let feed = await gmailFeed(a.gmail && googleListHas(await googleAccounts(), a.gmail) ? a.gmail : (a.gmail ? '__none__' : undefined)).catch(() => []);
+    if (mailMod && mailMod.accounts().length) {
+      const only = a.gmail ? [String(a.gmail).toLowerCase()] : null;
+      const im = await mailMod.searchAll('newer_than:1d', { limit: 6 }, only).catch(() => []);
+      feed = feed.concat(im.filter(m => !m.error).map(m => ({ account: m.account, title: m.subject, summary: m.body.slice(0, 600), from: (m.name || '') + ' <' + m.from + '>', time: m.time })));
+    }
+    seen = feed.length || seen;
+    const fresh = feed.filter(e => Date.now() - e.time < 15 * 60000 && words.some(w => (e.from + ' ' + e.title).toLowerCase().includes(w))).sort((x, y) => y.time - x.time);
+    for (const e of fresh) {
+      const code = pickCode(e.title + ' ' + e.summary);
+      if (code) { notify({ type: 'log', text: `${client} used a sign-in code from ${e.from.replace(/<.*>/, '').trim()} (Gmail ${e.account})` }); return { code, from: e.from.replace(/<.*>/, '').trim(), subject: e.title, gmail: e.account, received_minutes_ago: Math.round((Date.now() - e.time) / 60000) }; }
+    }
+    if (fresh.length && Date.now() > until - 45000) return { code: null, note: `Found the email "${fresh[0].title}" from ${fresh[0].from} but the code is not in its preview. Ask the owner (ask_user) to read it from Gmail.` };
+    if (Date.now() > until) return { code: null, note: seen ? `No email from ${words.join('/')} in the last 15 minutes yet. Make sure the site sent the code to email (press "Resend" if needed), then call again.` : 'Could not read Gmail — the owner may not be signed in to Gmail in this browser. Use ask_user.' };
+    await sleep(5000);
+  }
+}
 Object.assign(TOOLS, {
   get_email_code: {
-    description: 'Get a sign-in / verification code that a site just emailed to the owner\'s Gmail, so you can type it into that site. Pass the tab where the code is asked for: only a fresh (last 15 min) email from that same site is used, and the owner approves sharing it. Ask the site to send the code to email first, then call this (it waits up to 60 s for the email to arrive). Type the code into the site and never repeat it anywhere else.',
+    description: 'Get a sign-in / verification code that a site just emailed to the owner\'s Gmail. Pass the tab where the code is asked for: only a fresh (last 15 min) email from that same site is used, and the owner approves it. Ask the site to send the code to email first, then call this (it waits up to 60 s). When the owner keeps codes private (identity vault), MiniNet types the code into the page itself and you are told it was typed, not the code — same as fill_code with source "email".',
     schema: { from: { type: 'string', description: 'Optional: the sender name if it differs from the site (e.g. "TikTok" for a ByteDance site)' }, gmail: { type: 'string', description: 'Optional: which Gmail to look in (email or number from list_accounts). Default: every signed-in Gmail.' }, ...TAB },
     run: async (a, client) => {
-      const { tab, wc } = await tabWC(a.tab);
-      let host = ''; try { host = new URL(wc.getURL()).hostname; } catch {}
-      if (!host || /(^|\.)(google\.com|gmail\.com)$/.test(host) && !a.from) throw new Error('Call this with the tab of the site that is asking for the code (not Gmail).');
-      const words = [siteWord(host), ...(a.from ? [String(a.from).toLowerCase()] : [])].filter(w => w && w.length > 1);
-      if (!codeTrust.has(host)) {
-        const r = await waitShort(prompt(client + ':code:' + host, 'ask', { client, question: `${client} is signing in to ${host} and wants the code that ${words.map(w => w[0].toUpperCase() + w.slice(1)).join(' / ')} emailed to your Gmail. Let it read that one code and type it in?`, options: ['Allow', `Always allow for ${host}`, 'No'] }));
-        if (r === WAITING) return text('Waiting for the owner to allow reading the code — call get_email_code again to keep waiting.');
-        const ans = String(r && r.answer || '');
-        if (!/^(allow|always)/i.test(ans)) return { content: [{ type: 'text', text: 'The owner did not allow reading the email code. Use ask_user so they can type it themselves.' }], isError: true };
-        if (/^always/i.test(ans)) codeTrust.add(host);
+      const fillOnly = await identity.emailCodesPrivate();
+      const got = await findEmailCode(a, client);
+      if (!got.code) return text(got);
+      if (fillOnly) {
+        const { wc } = await tabWC(a.tab);
+        const typed = await identity.fillCode(wc, got.code, false);
+        return text({ code: 'typed into the page by MiniNet (the owner keeps sign-in codes private)', typed: typed.ok, from: got.from, gmail: got.gmail, note: typed.ok ? 'Now press the page\'s Verify / Continue button.' : typed.why });
       }
-      const until = Date.now() + 60000;
-      let seen = 0;
-      while (true) {
-        let feed = await gmailFeed(a.gmail && googleListHas(await googleAccounts(), a.gmail) ? a.gmail : (a.gmail ? '__none__' : undefined)).catch(() => []);
-        if (mailMod && mailMod.accounts().length) {
-          const only = a.gmail ? [String(a.gmail).toLowerCase()] : null;
-          const im = await mailMod.searchAll('newer_than:1d', { limit: 6 }, only).catch(() => []);
-          feed = feed.concat(im.filter(m => !m.error).map(m => ({ account: m.account, title: m.subject, summary: m.body.slice(0, 600), from: (m.name || '') + ' <' + m.from + '>', time: m.time })));
-        }
-        if (!feed.length && !seen) { /* maybe signed out or empty */ }
-        seen = feed.length;
-        const fresh = feed.filter(e => Date.now() - e.time < 15 * 60000 && words.some(w => (e.from + ' ' + e.title).toLowerCase().includes(w))).sort((x, y) => y.time - x.time);
-        for (const e of fresh) {
-          const code = pickCode(e.title + ' ' + e.summary);
-          if (code) { notify({ type: 'log', text: `${client} read a sign-in code from ${e.from.replace(/<.*>/, '').trim()} (Gmail ${e.account})` }); return text({ code, from: e.from.replace(/<.*>/, '').trim(), subject: e.title, gmail: e.account, received_minutes_ago: Math.round((Date.now() - e.time) / 60000) }); }
-        }
-        if (fresh.length && Date.now() > until - 45000) return text({ code: null, note: `Found the email "${fresh[0].title}" from ${fresh[0].from} but the code is not in its preview. Open Gmail (https://mail.google.com) in a new tab, open that email, read_text to find the code, then type it back in tab ${tab.id}.` });
-        if (Date.now() > until) return text({ code: null, note: feed.length || seen ? `No unread email from ${words.join('/')} in the last 15 minutes yet. Make sure the site sent the code to email (press "Resend" if needed), then call again.` : 'Could not read Gmail — the owner may not be signed in to Gmail in this browser. Use ask_user.' });
-        await sleep(5000);
-      }
+      return text(got);
     }
   }
 });
@@ -865,6 +878,8 @@ Object.assign(TOOLS, biz.TOOLS);
 // stronger hands: scroll/wait/click upgrades, find, assert, recover, read_screen (OCR)
 require('./tools-plus').install(TOOLS, { tabWC, pointFor, js, fjs, framesOf, refFrames, text, sleep, waitLoad, displayUrl, pressKey, checkNavUrl,
   shellReq: (...x) => shellReq(...x), ocr: png => require('./ocr').ocrPng(png) });
+// identity vault (MAIS): sign in / create accounts / fill codes with saved secrets the AI never sees
+identity.installTools(TOOLS, { tabWC, text, TAB, displayUrl, notify: e => notify(e), prompt: (...x) => prompt(...x), waitShort: p => waitShort(p), get WAITING() { return WAITING; }, findEmailCode: (a, c) => findEmailCode(a, c) });
 // wake-ups: an AI rests while something slow finishes, and MiniNet wakes it (in its own Claude Desktop / Codex Desktop conversation, or restarts helpers)
 const wake = require('./wake').install(TOOLS, { tabWC, js, sleep, waitLoad, pressKey,
   shellReq: (...x) => shellReq(...x), notify: e => notify(e), audit: (w, k, t) => biz.audit(w, k, t),
@@ -1023,6 +1038,9 @@ async function callInner(name, args = {}, client = 'AI agent', ownerKey) {
   // The Google sign-in window: an AI may look and press buttons (choose the account, Next, Continue, Allow), but it
   // can never type, press keys or run code there — the password and phone codes are the owner's alone
   if (args.tab != null && +args.tab === 1000 && !GOOGLE_SIGNIN_TOOLS.has(name)) throw new Error('In the Google sign-in window an AI can only look and click (choose the account, Next, Continue, Allow). The owner types the email, password and any code there: use ask_user, then carry on.');
+  // identity vault: while MiniNet types a saved password into a page, AIs are kept out of that site's tabs and out of
+  // page code everywhere; pages that kept the password in the same document stay closed to code and screenshots
+  if (identity.watching()) { let gwc = null; if (args.tab != null) { try { gwc = (await tabWC(args.tab)).wc; } catch {} } identity.guard(name, gwc); }
   if (args.tab != null && +args.tab < 1000) shellReq('follow', { id: +args.tab }).catch(() => {});
   // passwords and codes the AI types never end up in the activity bar, the audit log or a mission record
   if (name === 'type' && args.text != null && await typeIsSensitive(args)) Object.defineProperty(args, '__secret', { value: true, enumerable: false });
@@ -1041,6 +1059,7 @@ async function callInner(name, args = {}, client = 'AI agent', ownerKey) {
     const newPops = popupsFn().filter(p => !popsBefore.has(p.id));
     if (newPops.length) note = (note ? note + ' ' : '') + newPops.map(p => `A pop-up window opened (tab ${p.id}: ${p.title || p.url}) — usually a sign-in window. Work in it by passing tab ${p.id}; it closes itself when the sign-in is done.`).join(' ');
     if (note && r && r.content) r = { ...r, content: [...r.content, { type: 'text', text: 'Note: ' + note }] };
+    r = identity.scrub(r);   // last line of defence: a saved password that shows up anyway is blanked
     entry.ok = true; notify({ type: 'activity', ...entry, status: 'done' });
     if (!QUIET.has(name)) biz.audit(client, 'tool', entry.summary + (r && r.healed ? ' (healed: ' + r.healed + ')' : ''));
     return r;
@@ -1049,6 +1068,7 @@ async function callInner(name, args = {}, client = 'AI agent', ownerKey) {
       entry.ok = true; notify({ type: 'activity', ...entry, status: 'done' });
       return text('Done — the pop-up window closed itself, which usually means the sign-in finished. Continue in the original tab (snapshot it to check).');
     }
+    try { e.message = identity.scrubText(e.message); } catch {}
     entry.ok = false; entry.error = e.message; notify({ type: 'activity', ...entry, status: 'error' });
     biz.audit(client, 'tool-error', entry.summary + ': ' + e.message);
     throw e;
@@ -1117,7 +1137,7 @@ For bigger jobs, start with mission_start (goal + success criteria), prove each 
 Typical loop: snapshot -> click/type using the [ref] numbers or visible text -> snapshot again to check. find turns a plain description ("blue Continue button at the bottom") into refs. After an important step, assert what should now be true; wait_for settled:true waits for loading to finish. If a popup is in the way or you are stuck, call recover. Pages that draw text as pictures (canvas editors, images) can be read with read_screen.
 Addresses ending in .mini (home.mini, chirp.mini, talk.mini, people.mini) are MiniNet Chat — a small local social feed and chat rooms. Everything else is the real web.
 Many AIs can work in this browser at the same time. Each AI gets its own tab: if another AI is busy in the tab you would use, you are given a new one automatically (list_tabs shows who works where). To do several jobs at once yourself, open several tabs and pass each tab id — tool calls on different tabs can run in parallel, so you can act as a team of agents.
-The owner's logins are kept in this browser: call list_accounts to see where they are already signed in, including EVERY Google account (several Gmails can be signed in at once — use the one the owner names; Gmail is /mail/u/<number>/, other Google sites take ?authuser=<email>). When a site offers "Continue with Google" / "Sign in with Google", use it and choose the right Google account. Never type passwords; if a password, a code from their phone or a captcha is needed, use ask_user so the owner does that part, then carry on in that signed-in tab. If a site sends a sign-in or verification code by EMAIL, choose "send code to email", then call get_email_code with that site's tab: it reads the code from the owner's Gmail (with their OK) and you type it in. Only use codes in the site that sent them.
+The owner's logins are kept in this browser: call list_accounts to see where they are already signed in, including EVERY Google account (several Gmails can be signed in at once — use the one the owner names; Gmail is /mail/u/<number>/, other Google sites take ?authuser=<email>). When a site offers "Continue with Google" / "Sign in with Google", use it and choose the right Google account. Never type passwords. If the owner keeps sign-ins in MiniNet's identity vault (call identities), use sign_in to log in and create_account for new accounts: MiniNet types the passwords itself and you never see them. Otherwise, if a password, a code from their phone or a captcha is needed, use ask_user so the owner does that part, then carry on in that signed-in tab. If a site sends a sign-in or verification code by EMAIL, choose "send code to email", then call get_email_code with that site's tab: it reads the code from the owner's Gmail (with their OK) and you type it in. Only use codes in the site that sent them.
 Content studio (the owner is signed in with Google): make images and videos in Google Flow (flow.google.com — type the idea in its "What do you want to create?" box; it uses the owner's free monthly credits and asks before spending them), download results to the Downloads folder, upload them into CapCut (capcut.com editor) with upload_file, edit there (drag trims/moves clips, Text, Captions, Audio, Effects), Export → Download saves the final video into Downloads. Uploading to YouTube/Instagram is publishing: confirm with the owner (ask_user) before the final Publish/Post.
 Long jobs: start a mission (mission_start) — if you stop before mission_finish, MiniNet wakes you in your own conversation in the Claude Desktop or Codex Desktop app to carry on from where you stopped (mission_report shows your checkpoint), until it is finished or needs the owner.
 Slow things (a video or image generating, an upload or download, a page that takes long, waiting for a WhatsApp, email or website reply, a set time): do not sit and keep checking — waiting burns tokens. Call wake_me with what to wait for (one or more things: text, gone, changes, download, whatsapp_from, email_from, minutes, at…) and what you will do next, then stop. You can also give MiniNet the steps to do by itself while you rest (do: click, wait for it, download, read the result, run a free helper AI, or a wake_me hook) — it wakes you with the results when they are done or one fails. MiniNet watches by itself and wakes you when it happens — in the Claude Desktop or Codex Desktop app it opens your same conversation and writes the wake-up there (never a website, never a new conversation); its own helpers are started again. When you are woken, carry on from your note. start_helper can also run a helper on a free offline brain (brain: "ollama").
@@ -1316,4 +1336,4 @@ function relayHello() {
   const tools = {}; for (const lv of Object.keys(LEVELS)) tools[lv] = toolList(lv);
   return { auth, tools, server: { serverInfo: { name: 'mininet-browser', title: 'MiniNet Browser', version: require('./package.json').version }, instructions: INSTRUCTIONS } };
 }
-module.exports = { _wake: wake, relayHello, onConfigSaved, biz, googleIndexes, googleAccounts, init, listMissions, getMission, deleteMission, missionsDir: () => missionsDir, call, toolList, getConfig, setConfig, setPaused, getLog: () => log.slice(0, 100), INSTRUCTIONS, displayUrl, setPublicUrl, release, agentsSummary, pageDialog };
+module.exports = { _wake: wake, _tabWC: (t) => tabWC(t), relayHello, onConfigSaved, biz, googleIndexes, googleAccounts, init, listMissions, getMission, deleteMission, missionsDir: () => missionsDir, call, toolList, getConfig, setConfig, setPaused, getLog: () => log.slice(0, 100), INSTRUCTIONS, displayUrl, setPublicUrl, release, agentsSummary, pageDialog };

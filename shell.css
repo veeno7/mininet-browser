@@ -257,3 +257,12 @@ textarea.inp{font:12px Consolas,monospace;min-height:120px;resize:vertical;user-
 @keyframes pulse{50%{opacity:.45}}
 
 #views .tilelbl{position:absolute;z-index:5;pointer-events:none;color:#120b2a;font:700 11.5px/1 system-ui;padding:5px 9px;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,.35);max-width:60%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* identity vault panel */
+.set .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; font-size: 13px; flex-wrap: wrap; }
+.set .row .inp { flex: 1; min-width: 160px; margin: 0; }
+.pi.vi { flex-wrap: wrap; align-items: flex-start; }
+.pi.vi .tx { flex: 1 1 calc(100% - 44px); min-width: 0; }
+.pi.vi .tx small { white-space: normal; }
+.pi.vi .vctl { display: flex; gap: 6px; width: 100%; box-sizing: border-box; padding-left: 38px; margin-top: 6px; align-items: center; }
+.pi.vi .vctl select.inp.sm { flex: 1; width: auto; margin: 0; padding: 4px 6px; font-size: 12px; }
+.revealed { font: 13px ui-monospace, Consolas, monospace; background: var(--panel2, #222); padding: 4px 8px; border-radius: 6px; margin-top: 4px; user-select: all; word-break: break-all; }

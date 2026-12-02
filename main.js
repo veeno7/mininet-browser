@@ -519,7 +519,12 @@ function injectExtensions(wc) {
   try {
     const url = agent.displayUrl(wc.getURL());
     try { if (/^(accounts\.google\.com|accounts\.youtube\.com|gds\.google\.com)$/i.test(new URL(url).hostname)) return; } catch {}   // Google sign-in: keep the page exactly as Chrome makes it
+    const id = require('./identity'); const guarded = id.protectsUrl(url);
+    wc.__mnInjected = [];
     for (const e of ext.forUrl(url)) {
+      // sites with a sign-in saved in the identity vault: only trusted extensions may put code into them
+      if (e.js && guarded && !id.extTrusted(e)) continue;
+      if (e.js) wc.__mnInjected.push(e.id);
       if (e.css) wc.insertCSS(e.css).catch(() => {});
       if (e.js) wc.executeJavaScript(`try{(function(){\n${e.js}\n})()}catch(err){console.error('[MiniNet extension ${e.id}]',err)}`, false).catch(() => {});
     }
@@ -1331,6 +1336,8 @@ app.whenReady().then(async () => {
   try { ext.init(app.getPath('userData')); } catch (err) { startLog('ERROR extensions ' + err.message); }
   try { writeBridge(); } catch (err) { console.error('bridge', err); }
   createWindow();
+  // identity vault (MAIS): credential broker in its own process; owner-only management through this window
+  try { require('./identity').init({ userData: app.getPath('userData'), shellWc: () => win && !win.isDestroyed() ? win.webContents : null, log: startLog, ext, notifyShell: (ch, d) => win && !win.isDestroyed() && win.webContents.send(ch, d) }); } catch (err) { startLog('ERROR identity vault ' + err.message); }
   makeTray();
   try { initMail(); } catch (err) { startLog('ERROR mail ' + err.message); }
   try { makeCodexShortcut(); } catch (err) { startLog('ERROR codex shortcut ' + err.message); }

@@ -38,5 +38,7 @@ contextBridge.exposeInMainWorld('app', {
   secretHas: (key) => ipcRenderer.invoke('secret-has', key),
   llm: (req) => ipcRenderer.invoke('llm', req),
   transcribe: (req) => ipcRenderer.invoke('transcribe', req),
-  sitePerms: (op, a) => ipcRenderer.invoke('site-perms', op, a)
+  sitePerms: (op, a) => ipcRenderer.invoke('site-perms', op, a),
+  // identity vault (owner only)
+  vault: (op, a) => ipcRenderer.invoke('vault', op, a)
 });
