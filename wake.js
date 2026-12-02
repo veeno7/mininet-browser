@@ -12,14 +12,26 @@ const path = require('path');
 const crypto = require('crypto');
 const desk = require('./desktop-wake');
 
-const PAGE_CONDS = ['text', 'gone', 'url_contains', 'title_contains', 'selector', 'done_loading'];
-const ALL_CONDS = [...PAGE_CONDS, 'download', 'whatsapp_from', 'email_from', 'seconds'];
+const PAGE_CONDS = ['text', 'gone', 'url_contains', 'title_contains', 'selector', 'done_loading', 'changes'];
+const ALL_CONDS = [...PAGE_CONDS, 'download', 'whatsapp_from', 'email_from', 'seconds', 'minutes', 'at'];
 const TICK = 4000, RETRY_MS = 90e3, MAX_DELIVERY_TRIES = 3;
-// missions: wake a quiet AI whose mission is not finished, at most 12 times in a row.
-// Desktop apps (Claude Desktop / Codex Desktop) after 30 s quiet — safe, because MiniNet never writes while the app shows
-// the AI still working; MiniNet's own helpers after 3 min.
+// Missions (safety net): an AI that stops with its mission unfinished — and did NOT ask to be woken for something — is
+// nudged in its conversation after a quiet spell (desktop apps 2 min, MiniNet helpers 3 min; a mission can set its own
+// with nudge_after_seconds), at most 12 times in a row. MiniNet never writes while the app shows the AI still working.
+// The main way to rest is wake_me: the AI says what it is waiting for and is woken when THAT happens, however long it takes.
 const CONTINUE_AFTER = 3 * 60e3, CONTINUE_GAP = 5 * 60e3, MAX_CONTINUES = 12;
-const DESK_CONTINUE_AFTER = 30e3, DESK_CONTINUE_GAP = 60e3;
+const DESK_CONTINUE_AFTER = 120e3;
+// "at": a clock time — "21:30" (today, or tomorrow if that has passed; this computer's clock) or a full date-time
+function parseAt(v, from = Date.now()) {
+  const s = String(v).trim(), m = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?$/i);
+  if (m) {
+    let h = +m[1]; const ap = (m[4] || '').toLowerCase(); if (ap === 'pm' && h < 12) h += 12; if (ap === 'am' && h === 12) h = 0;
+    if (h > 23 || +m[2] > 59) return null;
+    const d = new Date(from); d.setHours(h, +m[2], +(m[3] || 0), 0); if (d.getTime() <= from) d.setDate(d.getDate() + 1); return d.getTime();
+  }
+  const t = Date.parse(s); return isNaN(t) ? null : t;
+}
+const hashText = t => crypto.createHash('sha1').update(String(t || '').replace(/\s+/g, ' ').trim()).digest('hex');
 const SOFT_RETRY_MS = 45e3;   // the app is busy, the owner has a draft in its message box, the app is starting…
 
 const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -28,7 +40,7 @@ const ago = ms => ms < 90e3 ? Math.round(ms / 1000) + ' seconds' : ms < 5400e3 ?
 
 function install(TOOLS, x) {
   const { notify = () => {}, audit = () => {}, downloadsDir, events, eventSeq, startHelper, helperInfo, orbitWake,
-    missions = () => [], activity = () => ({ busy: 0, last: 0 }), paused = () => false } = x;
+    missions = () => [], activity = () => ({ busy: 0, last: 0 }), paused = () => false, watchEvents = () => {} } = x;
   const continued = new Map();   // mission id -> { n, last }
   let dir = '', watches = [], seq = 0, homes = {}, busy = false, timer = null;
   const file = () => path.join(dir, 'wakeups.json');
@@ -62,47 +74,59 @@ function install(TOOLS, x) {
   }
 
   /* ---------- what to wait for ---------- */
-  function describeCond(w) {
-    const c = w.cond;
-    if (c.text != null) return `"${c.text}" appeared on the page`;
-    if (c.gone != null) return `"${c.gone}" disappeared from the page`;
-    if (c.url_contains != null) return `the tab's address now contains "${c.url_contains}"`;
-    if (c.title_contains != null) return `the page title now contains "${c.title_contains}"`;
-    if (c.selector != null) return `${c.selector} is now on the page`;
-    if (c.done_loading) return 'the page finished loading';
-    if (c.download != null) return c.download ? `a file with "${c.download}" in its name finished downloading` : 'a new download finished';
-    if (c.whatsapp_from != null) return `a new WhatsApp message arrived${c.whatsapp_from ? ' in the chat "' + c.whatsapp_from + '"' : ''}`;
-    if (c.email_from != null) return `a new email arrived${c.email_from ? ' from "' + c.email_from + '"' : ''}`;
-    if (c.seconds != null) return `${c.seconds} seconds passed`;
-    if (c.mission) return `your mission ${c.mission} is not finished and you went quiet`;
+  function describeOne(k, v, w) {
+    if (k === 'text') return `"${v}" appeared on the page`;
+    if (k === 'gone') return `"${v}" disappeared from the page`;
+    if (k === 'url_contains') return `the tab's address now contains "${v}"`;
+    if (k === 'title_contains') return `the page title now contains "${v}"`;
+    if (k === 'selector') return `${v} is now on the page`;
+    if (k === 'done_loading') return 'the page finished loading';
+    if (k === 'changes') return v ? `the part of the page at ${v} changed` : 'the page changed';
+    if (k === 'download') return v ? `a file with "${v}" in its name finished downloading` : 'a new download finished';
+    if (k === 'whatsapp_from') return `a new WhatsApp message arrived${v ? ' in the chat "' + v + '"' : ''}`;
+    if (k === 'email_from') return `a new email arrived${v ? ' from "' + v + '"' : ''}`;
+    if (k === 'seconds') return `${v} seconds passed`;
+    if (k === 'minutes') return `${v} minutes passed`;
+    if (k === 'at') return `it is ${new Date(w.atMs).toLocaleString()} (this computer's clock)`;
+    if (k === 'mission') return `your mission ${v} is not finished and you went quiet`;
     return 'the condition was met';
   }
-  async function met(w) {
-    const c = w.cond;
-    if (c.seconds != null) return Date.now() >= w.t + c.seconds * 1000 ? { what: describeCond(w) } : null;
-    if (c.download != null) {
+  function describeCond(w) { return Object.entries(w.cond).map(([k, v]) => describeOne(k, v, w)).join(' — or — '); }
+  async function pageText(w) { const r = await TOOLS.read_text.run({ tab: w.tab, selector: w.cond.changes || undefined, length: 400000 }); return (r.content || []).map(c => c.text || '').join('\n'); }
+  async function metOne(w, k, v) {
+    const one = what => ({ what: what || describeOne(k, v, w) });
+    if (k === 'seconds') return Date.now() >= w.t + v * 1000 ? one() : null;
+    if (k === 'minutes') return Date.now() >= w.t + v * 60e3 ? one() : null;
+    if (k === 'at') return Date.now() >= w.atMs ? one(`it is now ${new Date().toLocaleTimeString()} (you asked to be woken at ${new Date(w.atMs).toLocaleString()})`) : null;
+    if (k === 'download') {
       let files = []; try { files = fs.readdirSync(downloadsDir()); } catch {}
       for (const n of files) {
-        if (/\.(crdownload|part|tmp|download)$/i.test(n) || (c.download && !n.toLowerCase().includes(String(c.download).toLowerCase()))) continue;
-        try { const st = fs.statSync(path.join(downloadsDir(), n)); if (st.isFile() && st.mtimeMs > w.t - 2000 && Date.now() - st.mtimeMs > 3000) return { what: `the file "${n}" finished downloading (${Math.round(st.size / 1024)} KB, in Downloads)` }; } catch {}
+        if (/\.(crdownload|part|tmp|download)$/i.test(n) || (v && !n.toLowerCase().includes(String(v).toLowerCase()))) continue;
+        try { const st = fs.statSync(path.join(downloadsDir(), n)); if (st.isFile() && st.mtimeMs > w.t - 2000 && Date.now() - st.mtimeMs > 3000) return one(`the file "${n}" finished downloading (${Math.round(st.size / 1024)} KB, in Downloads)`); } catch {}
       }
       return null;
     }
-    if (c.whatsapp_from != null || c.email_from != null) {
-      const type = c.whatsapp_from != null ? 'whatsapp' : 'email', want = String(c.whatsapp_from != null ? c.whatsapp_from : c.email_from).toLowerCase();
-      const e = events().find(ev => ev.id > w.since && ev.type === type && (!want || String(type === 'whatsapp' ? ev.chat : ev.from || '').toLowerCase().includes(want)));
-      return e ? { what: type === 'whatsapp' ? `a new WhatsApp message arrived in "${e.chat}"` : `a new email arrived from ${e.from}: "${String(e.subject || '').slice(0, 120)}"` } : null;
+    if (k === 'whatsapp_from' || k === 'email_from') {
+      const type = k === 'whatsapp_from' ? 'whatsapp' : 'email', want = String(v).toLowerCase();
+      const e = events().find(ev => ev.id > w.since && ev.type === type && (!want || String(type === 'whatsapp' ? ev.chat : (ev.from || '') + ' ' + (ev.name || '')).toLowerCase().includes(want)));
+      return e ? one(type === 'whatsapp' ? `a new WhatsApp message arrived in "${e.chat}"${e.preview ? ': "' + String(e.preview).slice(0, 120) + '"' : ''}` : `a new email arrived from ${e.name ? e.name + ' <' + e.from + '>' : e.from}: "${String(e.subject || '').slice(0, 120)}"`) : null;
     }
     // page conditions, checked with MiniNet's own tools (run directly: they do not take the tab or need approval)
     try {
-      if (c.done_loading) { await TOOLS.wait_for.run({ tab: w.tab, settled: true, timeout: 1500 }); return { what: describeCond(w) }; }
-      const a = c.text != null ? { text: c.text } : c.gone != null ? { absent: c.gone } : c.url_contains != null ? { url_contains: c.url_contains } : c.title_contains != null ? { title_contains: c.title_contains } : { selector: c.selector };
+      if (k === 'changes') { const h = hashText(await pageText(w)); return w.baseline && h !== w.baseline ? one() : null; }
+      if (k === 'done_loading') { await TOOLS.wait_for.run({ tab: w.tab, settled: true, timeout: 1500 }); return one(); }
+      const a = k === 'text' ? { text: v } : k === 'gone' ? { absent: v } : k === 'url_contains' ? { url_contains: v } : k === 'title_contains' ? { title_contains: v } : { selector: v };
       await TOOLS.assert.run({ ...a, tab: w.tab });
-      return { what: describeCond(w) };
+      return one();
     } catch (e) {
       if (/No tab with id|tab is closed/i.test(e.message)) return { what: `the tab ${w.tab} was closed before it happened`, odd: true };
       return null;
     }
+  }
+  // several things to wait for: whichever happens first wakes the AI
+  async function met(w) {
+    for (const [k, v] of Object.entries(w.cond)) { if (k === 'mission') continue; const hit = await metOne(w, k, v).catch(() => null); if (hit) return hit; }
+    return null;
   }
 
   /* ---------- waking ---------- */
@@ -177,11 +201,12 @@ function install(TOOLS, x) {
     for (const m of missions()) {
       const act = activity(m.client), quiet = Date.now() - Math.max(act.last, m.lastStepAt || 0, m.startedAt);
       const channel = m.home && m.home.app ? { kind: 'desktop', home: m.home } : channelFor(m.client), onDesk = channel.kind === 'desktop';
-      if (act.busy || quiet < (onDesk ? DESK_CONTINUE_AFTER : CONTINUE_AFTER)) continue;                     // working, or waiting for the owner inside a tool
+      const after = m.nudgeAfter ? m.nudgeAfter * 1000 : onDesk ? DESK_CONTINUE_AFTER : CONTINUE_AFTER;
+      if (act.busy || quiet < after) continue;                                                              // working, or waiting for the owner inside a tool
       if (watches.some(w => w.by === m.client && ['watching', 'waking', 'retry'].includes(w.status))) continue;   // resting on purpose (wake_me), or being woken
       const c = continued.get(m.id) || { n: 0, last: 0 };
       if (c.n >= MAX_CONTINUES) { if (!c.told) { c.told = true; continued.set(m.id, c); notify({ type: 'wake', text: `${m.client}'s mission "${m.goal.slice(0, 60)}" stalled after ${MAX_CONTINUES} wake-ups — it needs you` }); } continue; }
-      if (Date.now() - c.last < (onDesk ? DESK_CONTINUE_GAP : CONTINUE_GAP)) continue;
+      if (Date.now() - c.last < Math.max(after, onDesk ? 60e3 : CONTINUE_GAP)) continue;
       if (channel.kind === 'inbox') continue;
       c.n++; c.last = Date.now(); continued.set(m.id, c);
       const w = { id: ++seq, by: m.client, t: Date.now(), cond: { mission: m.id }, tab: null, then: m.goal.slice(0, 300), channel, maxHours: 1, status: 'watching', since: eventSeq(), auto: true };
@@ -210,19 +235,27 @@ function install(TOOLS, x) {
     ...(w.status === 'retry' && w.waitingOn ? { waiting_on: w.waitingOn } : {}), ...(w.lastError && w.status !== 'woke' ? { problem: w.lastError } : {}) });
   TOOLS.wake_me = {
     level: 'browser',
-    description: 'Rest instead of waiting. When something takes a while — a video or image generating, an upload or download, a page loading, waiting for a WhatsApp or email reply — tell MiniNet what to wait for and what you will do next, then STOP (do not keep checking). MiniNet watches by itself and WAKES YOU when it happens: if you are in the Claude Desktop or Codex Desktop app on this computer, it opens your same conversation in that app and writes the wake-up there (never a website, never a new conversation); MiniNet\'s own helpers (offline Ollama too) are started again. MiniNet finds your conversation by itself; only if it says it cannot, pass chat_url. Give ONE thing to wait for: text (appears on the page), gone (text disappears, e.g. "Generating"), url_contains, title_contains, selector, done_loading, download (part of the file name, or "" for any new download), whatsapp_from (chat name, or "" for any), email_from (sender, or "" for any) or seconds. then = what you will do when woken (it is written into the wake-up so you can carry on).',
+    description: 'Rest instead of waiting — waiting costs tokens, resting costs nothing. When something takes a while (a video or image generating, an upload or download, a page that is slow, a reply you need on WhatsApp, email or a website, a job running by itself), tell MiniNet what to wait for and what you will do next, then STOP your turn. MiniNet watches by itself and WAKES YOU the moment it happens, however long that takes: if you are in the Claude Desktop or Codex Desktop app on this computer, it opens your same conversation and writes the wake-up there (never a website, never a new conversation); MiniNet\'s own helpers are started again. MiniNet finds your conversation by itself. Wait for one or more of these (whichever happens first wakes you): text (appears on the page), gone (text disappears, e.g. "Generating"), changes (the page — or the part at this CSS selector — changes, e.g. a new reply in a chat: "" for the whole page), url_contains, title_contains, selector, done_loading, download (part of the file name, or "" for any new download), whatsapp_from (chat name, or "" for any), email_from (sender, or "" for any), seconds, minutes, at (a clock time like "21:30", or a date-time). Page conditions need tab. then = what you will do when woken (it is written into the wake-up so you can carry on).',
     schema: { text: { type: 'string' }, gone: { type: 'string' }, url_contains: { type: 'string' }, title_contains: { type: 'string' }, selector: { type: 'string' }, done_loading: { type: 'boolean' },
-      download: { type: 'string' }, whatsapp_from: { type: 'string' }, email_from: { type: 'string' }, seconds: { type: 'integer' },
+      changes: { type: 'string', description: 'Wake me when the page changes ("") or the part of it at this CSS selector changes.' },
+      download: { type: 'string' }, whatsapp_from: { type: 'string' }, email_from: { type: 'string' }, seconds: { type: 'integer' }, minutes: { type: 'number' },
+      at: { type: 'string', description: 'A clock time ("21:30", this computer\'s clock) or a date-time ("2026-12-02T09:00+01:00").' },
       then: { type: 'string', description: 'What you will do when woken up.' }, chat_url: { type: 'string', description: 'Only if MiniNet says it cannot find your conversation: its desktop-app link — claude://claude.ai/chat/<id> (Claude Desktop) or codex://threads/<thread id> (Codex Desktop).' }, max_hours: { type: 'number', description: 'Wake me anyway after this long (default 12, max 72).' }, tab: { type: 'integer' } },
     required: ['then'],
     run: async (a, who) => {
       const given = ALL_CONDS.filter(k => a[k] != null && a[k] !== false);
-      if (given.length !== 1) throw new Error('Give exactly one thing to wait for: ' + ALL_CONDS.join(', ') + (given.length ? ` (you gave ${given.join(', ')})` : '') + '.');
-      const k = given[0];
-      if (k === 'seconds' && !(+a.seconds > 0)) throw new Error('seconds must be more than 0.');
-      const w = { id: ++seq, by: who, t: Date.now(), cond: { [k]: k === 'done_loading' ? true : k === 'seconds' ? +a.seconds : String(a[k]) }, tab: PAGE_CONDS.includes(k) ? (a.tab != null ? +a.tab : null) : null,
+      if (!given.length) throw new Error('Say what to wait for — one or more of: ' + ALL_CONDS.join(', ') + '. With several, whichever happens first wakes you.');
+      const cond = {};
+      for (const k of given) cond[k] = k === 'done_loading' ? true : ['seconds', 'minutes'].includes(k) ? +a[k] : String(a[k]);
+      if (cond.seconds != null && !(cond.seconds > 0)) throw new Error('seconds must be more than 0.');
+      if (cond.minutes != null && !(cond.minutes > 0)) throw new Error('minutes must be more than 0.');
+      const pageWait = given.some(k => PAGE_CONDS.includes(k));
+      const w = { id: ++seq, by: who, t: Date.now(), cond, tab: pageWait ? (a.tab != null ? +a.tab : null) : null,
         then: String(a.then).slice(0, 1500), channel: null, maxHours: Math.min(72, Math.max(0.05, +a.max_hours || 12)), status: 'watching', since: eventSeq() };
-      if (PAGE_CONDS.includes(k) && w.tab == null) { seq--; throw new Error('Say which tab to watch (tab).'); }
+      if (pageWait && w.tab == null) { seq--; throw new Error('Say which tab to watch (tab).'); }
+      if (cond.at != null) { w.atMs = parseAt(cond.at); if (!w.atMs) { seq--; throw new Error('at must be a clock time like "21:30" or a date-time like "2026-12-02T09:00".'); } if (w.atMs > w.t + 72 * 3600e3) { seq--; throw new Error('at must be within the next 72 hours.'); } w.maxHours = Math.max(w.maxHours, (w.atMs - w.t) / 3600e3 + 0.1); }
+      if (cond.changes != null) { try { w.baseline = hashText(await pageText(w)); } catch (e) { seq--; throw new Error('Cannot read that ' + (cond.changes ? 'part of the page (' + cond.changes + ')' : 'page') + ': ' + e.message); } }
+      if (cond.whatsapp_from != null || cond.email_from != null) watchEvents();   // start MiniNet's WhatsApp / Gmail watcher
       // where do you live? Claude Desktop / Codex Desktop: find your exact conversation now (an error here means nothing is scheduled)
       let found = null;
       if (desk.appFor(who)) { try { found = await bind(who, a.chat_url, a.then); } catch (e) { seq--; throw new Error('No wake-up was set. ' + e.message); } }
@@ -235,7 +268,7 @@ function install(TOOLS, x) {
       if (w.chain >= 5) throw new Error('This job has already been woken up 5 times in a row — finish it now or report what is blocking it.');
       // already true? then there is nothing to wait for
       const now = await met(w).catch(() => null);
-      if (now && !now.odd && k !== 'seconds') return { content: [{ type: 'text', text: JSON.stringify({ already_done: true, what: now.what, note: 'It has already happened — carry on now, no wake-up needed.' }, null, 2) }] };
+      if (now && !now.odd) return { content: [{ type: 'text', text: JSON.stringify({ already_done: true, what: now.what, note: 'It has already happened — carry on now, no wake-up needed.' }, null, 2) }] };
       watches.push(w); save();
       audit('wake', 'watch', `#${w.id} for ${who}: wait until ${describeCond(w)}; wake ${w.channel.kind}${w.channel.home ? ' ' + w.channel.home.link : ''}`);
       notify({ type: 'wake', text: `Watching for ${who}: ${describeCond(w)}` });
@@ -260,6 +293,7 @@ function install(TOOLS, x) {
     init(userData) {
       dir = path.join(userData, 'wake'); fs.mkdirSync(dir, { recursive: true }); desk.setDir(dir); load();
       for (const w of watches) { if (w.status === 'waking') { w.status = 'retry'; w.retryAt = Date.now() + 10e3; } if (w.answer === 'waiting') w.answer = 'unknown'; }
+      if (watches.some(w => w.status === 'watching' && w.cond && (w.cond.whatsapp_from != null || w.cond.email_from != null))) setTimeout(() => { try { watchEvents(); } catch {} }, 15e3);
       clearInterval(timer); timer = setInterval(() => tick().catch(() => {}), TICK);
     },
     stop() { clearInterval(timer); timer = null; },

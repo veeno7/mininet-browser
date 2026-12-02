@@ -34,7 +34,8 @@ desk.answer = async (home, marker) => { await new Promise(r => setTimeout(r, 150
 require('./main.js'); const agent = require('./agent');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let pass = 0, fail = 0; const ok = (n, c, extra) => { console.log((c ? 'PASS ' : 'FAIL ') + n + (!c && extra ? '  → ' + String(extra).slice(0, 500) : '')); c ? pass++ : fail++; };
-const PAGES = { '/flow.html': `<!doctype html><title>Flow</title><div id=s>Generating your video 10%</div><script>let p=10;const t=setInterval(()=>{p+=30;document.getElementById('s').textContent=p<100?'Generating your video '+p+'%':'Your video is ready — Download';if(p>=100)clearInterval(t);},1500);</script>` };
+const PAGES = { '/chat.html': `<!doctype html><title>Support chat</title><div id=clock></div><div id=replies><p>Agent: hello</p></div><script>setInterval(()=>{document.getElementById('clock').textContent=new Date().toISOString();},500);setTimeout(()=>{const p=document.createElement('p');p.textContent='Agent: your refund is approved';document.getElementById('replies').appendChild(p);},6000);</script>`,
+  '/flow.html': `<!doctype html><title>Flow</title><div id=s>Generating your video 10%</div><script>let p=10;const t=setInterval(()=>{p+=30;document.getElementById('s').textContent=p<100?'Generating your video '+p+'%':'Your video is ready — Download';if(p>=100)clearInterval(t);},1500);</script>` };
 http.createServer((req, res) => { const b = PAGES[req.url.split('?')[0]]; res.writeHead(b ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(b || 'nf'); }).listen(8898, '127.0.0.1');
 async function call(name, args = {}, as = 'Claude') {
   const c = agent.getConfig();
@@ -112,13 +113,46 @@ app.whenReady().then(async () => {
     ok('an AI with no desktop conversation is kept in the list for the owner, nothing is typed anywhere', byId(id6).status === 'waiting_for_ai' && plain() === sentBefore, JSON.stringify(byId(id6)));
 
     // 7) missions remember their conversation for keep-going wake-ups
-    r = await call('mission_start', { goal: 'Make the promo video', success_criteria: ['The video is in Downloads'] });
+    // 7b) more ways to wait: several conditions (first one wins), a part of the page changing (a reply), a clock time, WhatsApp / email
+    const flow2 = (await call('open_tab', { url: 'http://127.0.0.1:8898/flow.html' })).data.opened;
+    r = await call('wake_me', { tab: flow2, gone: 'Generating', minutes: 30, then: 'download it' });
+    ok('several things to wait for are accepted (whichever happens first)', !r.err && / — or — /.test(r.data.waiting_for), r.t);
+    const idA = r.data.watching;
+    ok('…and the first one that happens wakes the AI', !!(await until(async () => byId(idA).status === 'woke' && /disappeared/.test(byId(idA).happened), 20000)), JSON.stringify(byId(idA)));
+    const chat = (await call('open_tab', { url: 'http://127.0.0.1:8898/chat.html' })).data.opened;
+    r = await call('wake_me', { tab: chat, changes: '#replies', then: 'read the reply and answer it' });
+    const idB = r.data.watching;
+    await sleep(3000);
+    ok('changes: a clock ticking elsewhere on the page does not wake the AI', byId(idB).status === 'watching');
+    ok('changes: a new reply in that part of the page wakes the AI', !!(await until(async () => byId(idB).status === 'woke', 15000)), JSON.stringify(byId(idB)));
+    const soon = new Date(Date.now() + 5000), hhmmss = [soon.getHours(), soon.getMinutes(), soon.getSeconds()].map(n => String(n).padStart(2, '0')).join(':');
+    r = await call('wake_me', { at: hhmmss, then: 'post the update' });
+    const idC = r.data.watching;
+    await sleep(1500);
+    ok('at: not woken before the clock time', byId(idC).status === 'watching', JSON.stringify(byId(idC)));
+    ok('at: woken at the clock time', !!(await until(async () => byId(idC).status === 'woke', 15000)), JSON.stringify(byId(idC)));
+    r = await call('wake_me', { at: 'next tuesday-ish', then: 'x' });
+    ok('at: an unclear time is refused', r.err && /clock time/.test(r.t), r.t);
+    const biz = require('./business');
+    r = await call('wake_me', { whatsapp_from: 'Mikun', then: 'reply to Mikun' });
+    const idD = r.data.watching;
+    biz.pushEvent({ type: 'whatsapp', chat: 'Someone else', unread: 1, preview: 'hi', untrusted: true });
+    await sleep(5000);
+    ok('whatsapp_from: a message from someone else does not wake the AI', byId(idD).status === 'watching');
+    biz.pushEvent({ type: 'whatsapp', chat: 'Mikun Glam', unread: 2, preview: 'I have sent the files', untrusted: true });
+    ok('whatsapp_from: a message in that chat wakes the AI, with a preview', !!(await until(async () => byId(idD).status === 'woke' && /Mikun Glam.*sent the files/.test(byId(idD).happened), 15000)), JSON.stringify(byId(idD)));
+    r = await call('wake_me', { email_from: 'Tflow', then: 'read the email' });
+    const idE = r.data.watching;
+    biz.pushEvent({ type: 'email', gmail: 'me', from: 'hello@tflow.ng', name: 'Tflow Studio', subject: 'Invoice', preview: '' });
+    ok('email_from: matched by the sender name too', !!(await until(async () => byId(idE).status === 'woke', 15000)), JSON.stringify(byId(idE)));
+
+    r = await call('mission_start', { goal: 'Make the promo video', success_criteria: ['The video is in Downloads'], nudge_after_seconds: 30 });
     r.data = r.data || {};
     ok('mission_start binds the mission to the AI\'s conversation', /Claude Desktop app/.test(r.data.keep_going) && finds[finds.length - 1].key === 'Make the promo video', r.t);
     const mid = (r.data.mission);
     // 8) keep-going: the mission is not finished and the AI went quiet → woken in its conversation after 30 s
-    const kg = await until(async () => sent.find(x => x.text.includes('your mission #' + mid)), 50000);
-    ok('keep-going: an unfinished mission wakes the AI in its own conversation after 30 s quiet', kg && kg.home.app === 'claude' && /mission_report/.test(kg.text), JSON.stringify(sent.slice(-1)));
+    const kg = await until(async () => sent.find(x => x.text.includes('your mission #' + mid)), 60000);
+    ok('keep-going: an unfinished mission wakes the AI in its own conversation after its quiet time (30 s here)', kg && kg.home.app === 'claude' && /mission_report/.test(kg.text), JSON.stringify(sent.slice(-1)));
     // the next keep-going finds the app busy (AI still working), then the mission is finished → that wake-up is dropped
     wakeScript = ['busy', 'busy', 'busy', 'busy'];
     const w2 = await until(async () => W().find(w => w.cond.mission === mid && w.status === 'retry' && w.waitingOn === 'busy'), 80000);
