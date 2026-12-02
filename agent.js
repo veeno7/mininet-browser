@@ -54,7 +54,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const text = t => ({ content: [{ type: 'text', text: typeof t === 'string' ? t : JSON.stringify(t, null, 2) }] });
 
 async function tabWC(tab) {
-  if (tab != null && +tab > 1000) {   // a sign-in pop-up window
+  if (tab != null && +tab >= 1000) {   // a sign-in pop-up window (1000 = the Google sign-in window)
     const p = popupsFn().find(x => x.id === +tab);
     if (!p) throw new Error(`The pop-up window ${tab} is closed (sign-in pop-ups close themselves when done). Use list_tabs.`);
     return { tab: p, wc: webContents.fromId(p.wcId) };
@@ -749,7 +749,7 @@ function deleteMission(id) {
 Object.assign(TOOLS, {
   list_accounts: {
     description: 'See which sites the owner is already signed in to in this browser (Google, YouTube, CapCut, GitHub, Instagram, Facebook, TikTok, X, LinkedIn, WhatsApp) and ALL the Google accounts signed in here, each with its number. On sites with "Continue with Google", pick the Google account the owner wants instead of typing a password.',
-    schema: {}, run: async () => { if (!accountsFn) throw new Error('Not available'); const a = await accountsFn(); return text({ signed_in: a.sites.filter(s => s.signedIn).map(s => s.name), not_signed_in: a.sites.filter(s => !s.signedIn).map(s => s.name), google_accounts: a.google.map(g => ({ email: g.email, name: g.name, number: g.index })), other_gmails_read_by_app_password: mailMod ? mailMod.accounts().map(x => x.email) : [], how_to_use_a_google_account: 'Gmail: https://mail.google.com/mail/u/<number>/ . Other Google sites (YouTube, Drive, Flow…): add ?authuser=<email>. On a "Choose an account" screen click the account you want. To add another account, open https://accounts.google.com/AddSession: MiniNet opens its own Google sign-in window (Google refuses sign-ins inside a tab) where the owner types the email and password (ask_user); when they finish, the account appears here.' }); }
+    schema: {}, run: async () => { if (!accountsFn) throw new Error('Not available'); const a = await accountsFn(); return text({ signed_in: a.sites.filter(s => s.signedIn).map(s => s.name), not_signed_in: a.sites.filter(s => !s.signedIn).map(s => s.name), google_accounts: a.google.map(g => ({ email: g.email, name: g.name, number: g.index })), other_gmails_read_by_app_password: mailMod ? mailMod.accounts().map(x => x.email) : [], how_to_use_a_google_account: 'Gmail: https://mail.google.com/mail/u/<number>/ . Other Google sites (YouTube, Drive, Flow…): add ?authuser=<email>. On a "Choose an account" screen click the account you want. To add another account, open https://accounts.google.com/AddSession: MiniNet opens its own Google sign-in window (Google refuses sign-ins inside a tab) where the owner types the email and password (ask_user); when they finish, the account appears here. That window is tab 1000 in list_tabs: you can snapshot it and click its buttons (choose the account, Next, Continue, Allow) for the owner, but only the owner types in it. A website "Sign in with Google" also runs in that window and comes back to the website tab by itself.' }); }
   },
   answer_dialog: {
     description: 'Choose how the NEXT pop-up (alert / confirm "Are you sure?" / prompt asking for text) in a tab is answered. Without this, pop-ups in a tab you are working in are answered OK (prompts get their default text) and the result tells you what was shown.',
@@ -1001,6 +1001,7 @@ function agentsSummary() { return [...owners.entries()].filter(([, o]) => Date.n
 
 const inFlight = new Map(), lastSeen = new Map();   // per AI: tool calls running right now, and when it last did anything
 function aiActivity(client) { return { busy: inFlight.get(client) || 0, last: lastSeen.get(client) || 0 }; }
+const GOOGLE_SIGNIN_TOOLS = new Set(['snapshot', 'screenshot', 'read_text', 'find', 'click', 'wait_for', 'assert', 'scroll', 'hover', 'read_screen']);
 async function call(name, args = {}, client = 'AI agent', ownerKey) {
   inFlight.set(client, (inFlight.get(client) || 0) + 1); lastSeen.set(client, Date.now());
   try { return await callInner(name, args, client, ownerKey); }
@@ -1019,6 +1020,9 @@ async function callInner(name, args = {}, client = 'AI agent', ownerKey) {
     else claim(key, client, +args.tab);
   }
   if (name === 'open_tab' && args.background == null && anotherBusy(key)) args.background = true;
+  // The Google sign-in window: an AI may look and press buttons (choose the account, Next, Continue, Allow), but it
+  // can never type, press keys or run code there — the password and phone codes are the owner's alone
+  if (args.tab != null && +args.tab === 1000 && !GOOGLE_SIGNIN_TOOLS.has(name)) throw new Error('In the Google sign-in window an AI can only look and click (choose the account, Next, Continue, Allow). The owner types the email, password and any code there: use ask_user, then carry on.');
   if (args.tab != null && +args.tab < 1000) shellReq('follow', { id: +args.tab }).catch(() => {});
   // passwords and codes the AI types never end up in the activity bar, the audit log or a mission record
   if (name === 'type' && args.text != null && await typeIsSensitive(args)) Object.defineProperty(args, '__secret', { value: true, enumerable: false });

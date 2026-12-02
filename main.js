@@ -363,7 +363,13 @@ function afterGoogleSignIn(fromUrl, fromWc) {
   } catch {}
   return 'https://mail.google.com/mail/';
 }
-function popupList() { return [...popups.entries()].filter(([, w]) => !w.isDestroyed()).map(([id, w]) => ({ id, wcId: w.webContents.id, url: w.webContents.getURL(), title: w.webContents.getTitle() || 'Sign-in window', active: false, loading: w.webContents.isLoading(), popup: true })); }
+function popupList() {
+  const l = [...popups.entries()].filter(([, w]) => !w.isDestroyed()).map(([id, w]) => ({ id, wcId: w.webContents.id, url: w.webContents.getURL(), title: w.webContents.getTitle() || 'Sign-in window', active: false, loading: w.webContents.isLoading(), popup: true }));
+  // the clean Google sign-in window is "tab 1000": an AI can see it and press "Choose an account", "Next", "Continue",
+  // "Allow" for the owner — but never type in it (the owner types the password; see agent.js GOOGLE_SIGNIN_TAB)
+  if (gsignWin && !gsignWin.isDestroyed()) l.unshift({ id: 1000, wcId: gsignWin.webContents.id, url: gsignWin.webContents.getURL(), title: 'Google sign-in window: ' + (gsignWin.webContents.getTitle() || ''), active: false, loading: gsignWin.webContents.isLoading(), popup: true, googleSignIn: true });
+  return l;
+}
 
 /* ---------------- adding a Google account in a clean window ----------------
    Google refuses to sign in ("This browser or app may not be secure") inside MiniNet's tabs, which carry MiniNet's
