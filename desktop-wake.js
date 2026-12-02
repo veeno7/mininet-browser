@@ -181,7 +181,7 @@ async function wake(home, text, marker) {
   const r = await ask('send', { app, text, ...expect }, 60000).catch(e => { throw soft('timeout', e.message); });
   if (r.already) return { already: true, file: home.file, from: expect.from, at: Date.now() };
   if (!r.ok) throw soft(r.code || 'error', `${where(home)}: ${r.error}`);
-  return { sent: true, title: r.title, url: r.url, file: home.file, from: expect.from, at: Date.now() };
+  return { sent: true, title: String(r.title || '').replace(/\s+-\s+Claude$/, ''), url: r.url, file: home.file, from: expect.from, at: Date.now() };
 }
 
 // After sending: wait for the AI's answer. Codex — its thread file; Claude — the app's screen.
@@ -215,7 +215,9 @@ async function answer(home, marker, sent, { maxMs = 40 * 60e3, onStart } = {}) {
     if (++idle < 2) continue;
     const t = String(st.text || ''), at = t.lastIndexOf(marker.slice(-12));
     let reply = at >= 0 ? t.slice(at + 12) : t.slice(-1500);
-    reply = reply.replace(/￼/g, '').replace(/\n(Copy|Retry|Edit|Give positive feedback|Give negative feedback|Claude is AI and can make mistakes\.|Add files, connectors, and more|Dictate|Microphone|Opus [\d.]+|Sonnet [\d.]+|Haiku [\d.]+|Extra)\s*(?=\n|$)/g, '\n').replace(/\n{2,}/g, '\n').trim();
+    // keep the answer itself: drop the app's buttons, timestamps, tool rows and its one-line "Claude responded:" preview
+    const NOISE = /^(Copy|Retry|Edit|Share|Give positive feedback|Give negative feedback|Claude is AI and can make mistakes\.|Add files, connectors, and more|Dictate|Microphone|Stop response|Send message|(Opus|Sonnet|Haiku|Fable|Mythos) [\d.]+|Extra|just now|\d+ (seconds?|minutes?|hours?) ago|Claude responded:.*|Claude is responding|(Used|Using) [^.!?]{0,160}|Thought for .{1,20}|Ran \d+ commands?|Linked to .*|Which computer|running)$/;
+    reply = reply.replace(/\uFFFC/g, '').split('\n').map(l => l.trim()).filter(l => l && !NOISE.test(l)).filter((l, i, a) => l !== a[i - 1]).join('\n').trim();
     return { ok: true, reply: reply.slice(0, 3000) };
   }
   return { ok: false, reply: 'no answer yet after ' + Math.round(maxMs / 60e3) + ' minutes' };
