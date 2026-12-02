@@ -15,7 +15,11 @@ const desk = require('./desktop-wake');
 const PAGE_CONDS = ['text', 'gone', 'url_contains', 'title_contains', 'selector', 'done_loading'];
 const ALL_CONDS = [...PAGE_CONDS, 'download', 'whatsapp_from', 'email_from', 'seconds'];
 const TICK = 4000, RETRY_MS = 90e3, MAX_DELIVERY_TRIES = 3;
-const CONTINUE_AFTER = 3 * 60e3, CONTINUE_GAP = 5 * 60e3, MAX_CONTINUES = 12;   // missions: wake a quiet AI after 3 min, at most every 5 min, 12 times
+// missions: wake a quiet AI whose mission is not finished, at most 12 times in a row.
+// Desktop apps (Claude Desktop / Codex Desktop) after 30 s quiet — safe, because MiniNet never writes while the app shows
+// the AI still working; MiniNet's own helpers after 3 min.
+const CONTINUE_AFTER = 3 * 60e3, CONTINUE_GAP = 5 * 60e3, MAX_CONTINUES = 12;
+const DESK_CONTINUE_AFTER = 30e3, DESK_CONTINUE_GAP = 60e3;
 const SOFT_RETRY_MS = 45e3;   // the app is busy, the owner has a draft in its message box, the app is starting…
 
 const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -140,6 +144,7 @@ function install(TOOLS, x) {
     }).catch(e => { w.answer = 'unknown'; w.reply = e.message; save(); });
   }
   async function fire(w, hit) {
+    if (w.cond.mission && !missions().some(m => m.id === w.cond.mission)) { w.status = 'cancelled'; w.lastError = 'the mission was finished or stopped before the wake-up was needed'; save(); return; }
     w.status = 'waking'; w.firedAt = w.firedAt || Date.now(); w.happened = hit.what || 'timed out'; w.message = w.message || message(w, hit); save();
     if (!w.toldFire) { w.toldFire = true; notify({ type: 'wake', text: `${w.by}: ${hit.timeout ? 'wake-up time ran out' : hit.what} — waking it` }); }
     if (w.channel.kind === 'inbox') {
@@ -171,12 +176,12 @@ function install(TOOLS, x) {
     if (paused()) return;
     for (const m of missions()) {
       const act = activity(m.client), quiet = Date.now() - Math.max(act.last, m.lastStepAt || 0, m.startedAt);
-      if (act.busy || quiet < CONTINUE_AFTER) continue;                                                     // working, or waiting for the owner inside a tool
+      const channel = m.home && m.home.app ? { kind: 'desktop', home: m.home } : channelFor(m.client), onDesk = channel.kind === 'desktop';
+      if (act.busy || quiet < (onDesk ? DESK_CONTINUE_AFTER : CONTINUE_AFTER)) continue;                     // working, or waiting for the owner inside a tool
       if (watches.some(w => w.by === m.client && ['watching', 'waking', 'retry'].includes(w.status))) continue;   // resting on purpose (wake_me), or being woken
       const c = continued.get(m.id) || { n: 0, last: 0 };
       if (c.n >= MAX_CONTINUES) { if (!c.told) { c.told = true; continued.set(m.id, c); notify({ type: 'wake', text: `${m.client}'s mission "${m.goal.slice(0, 60)}" stalled after ${MAX_CONTINUES} wake-ups — it needs you` }); } continue; }
-      if (Date.now() - c.last < CONTINUE_GAP) continue;
-      const channel = m.home && m.home.app ? { kind: 'desktop', home: m.home } : channelFor(m.client);
+      if (Date.now() - c.last < (onDesk ? DESK_CONTINUE_GAP : CONTINUE_GAP)) continue;
       if (channel.kind === 'inbox') continue;
       c.n++; c.last = Date.now(); continued.set(m.id, c);
       const w = { id: ++seq, by: m.client, t: Date.now(), cond: { mission: m.id }, tab: null, then: m.goal.slice(0, 300), channel, maxHours: 1, status: 'watching', since: eventSeq(), auto: true };

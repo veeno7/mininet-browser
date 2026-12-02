@@ -108,7 +108,20 @@ app.whenReady().then(async () => {
 
     // 7) missions remember their conversation for keep-going wake-ups
     r = await call('mission_start', { goal: 'Make the promo video', success_criteria: ['The video is in Downloads'] });
+    r.data = r.data || {};
     ok('mission_start binds the mission to the AI\'s conversation', /Claude Desktop app/.test(r.data.keep_going) && finds[finds.length - 1].key === 'Make the promo video', r.t);
+    const mid = (r.data.mission);
+    // 8) keep-going: the mission is not finished and the AI went quiet → woken in its conversation after 30 s
+    const kg = await until(async () => sent.find(x => x.text.includes('your mission #' + mid)), 50000);
+    ok('keep-going: an unfinished mission wakes the AI in its own conversation after 30 s quiet', kg && kg.home.app === 'claude' && /mission_report/.test(kg.text), JSON.stringify(sent.slice(-1)));
+    // the next keep-going finds the app busy (AI still working), then the mission is finished → that wake-up is dropped
+    wakeScript = ['busy', 'busy', 'busy', 'busy'];
+    const w2 = await until(async () => W().find(w => w.cond.mission === mid && w.status === 'retry' && w.waitingOn === 'busy'), 80000);
+    ok('keep-going: never writes while the app shows the AI still working', !!w2 && !sent.some((x, i) => i > sent.indexOf(kg) && x.text.includes('your mission #' + mid)));
+    await call('mission_finish', { summary: 'done' });
+    if (w2) w2.retryAt = Date.now();
+    ok('keep-going: a waiting wake-up is dropped once the mission is finished', !!(await until(async () => w2 && w2.status === 'cancelled', 10000)), w2 && JSON.stringify(w2));
+    wakeScript = [];
     const keep = agent._wake._test;
     ok('helpers are still restarted, Orbit still written to', keep.channelFor('Orbit · Helper 2').kind === 'helper' && keep.channelFor('Orbit').kind === 'orbit');
   } catch (e) { console.log('ERROR', e.stack); fail++; }
