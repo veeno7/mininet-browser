@@ -580,7 +580,15 @@ function missionInit(userData) {
   fs.mkdirSync(missionsDir, { recursive: true });
   for (const f of fs.readdirSync(missionsDir)) {
     if (!f.endsWith('.json')) continue;
-    try { const m = JSON.parse(fs.readFileSync(path.join(missionsDir, f), 'utf8')); if (m.status === 'running') m.status = 'interrupted'; missions.set(m.id, m); } catch {}
+    try { const m = JSON.parse(fs.readFileSync(path.join(missionsDir, f), 'utf8')); missions.set(m.id, m); } catch {}
+  }
+  // a running mission survives a MiniNet restart (update, crash, reboot): it stays the AI's mission, and keep-going can
+  // still wake that AI in its own conversation. Only one mission per AI can be running — the newest.
+  const newest = new Map();
+  for (const m of missions.values()) if (m.status === 'running') { const o = newest.get(m.client); if (!o || m.startedAt > o.startedAt) newest.set(m.client, m); }
+  for (const m of missions.values()) if (m.status === 'running') {
+    if (newest.get(m.client) !== m) { m.status = 'interrupted'; continue; }
+    activeMission.set(m.client, m.id); (m.notes = m.notes || []).push({ t: Date.now(), text: 'MiniNet restarted; the mission carries on.' });
   }
 }
 const saveTimers = new Map();

@@ -8,6 +8,10 @@ const { app } = require('electron'); app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('no-proxy-server');
 const PROF = '/tmp/claude-0/mn-wake-profile'; fs.rmSync(PROF, { recursive: true, force: true }); fs.mkdirSync(PROF, { recursive: true });
 app.setPath('userData', PROF);
+// a mission that was running when MiniNet last closed (update, crash, reboot): it must carry on, and keep-going must still wake its AI
+fs.mkdirSync(path.join(PROF, 'missions'), { recursive: true });
+fs.writeFileSync(path.join(PROF, 'missions', '20261202-aaaaaa.json'), JSON.stringify({ id: '20261202-aaaaaa', client: 'Claude Desktop', goal: 'Finish the upload after a restart', status: 'running', startedAt: Date.now() - 600e3,
+  home: { app: 'claude', id: 'restart-test', path: '/chat/restart-test', link: 'claude://claude.ai/chat/restart-test', title: 'Restart test' }, limits: { max_steps: 40, allowed_sites: [] }, criteria: [{ n: 1, text: 'x', status: 'pending' }], steps: [], notes: [] }));
 
 // ---- stand-in for the desktop apps ----
 const desk = require('./desktop-wake');
@@ -20,6 +24,7 @@ desk.find = async (appName, link, key) => {
   return { home: { ...desk.codexHome('01a1985f-6af0-7a23-8a1a-46eb00b9d37b'), title: 'Check MiniNet browser capabilities' }, how: 'session file' };
 };
 desk.wake = async (home, text, marker) => {
+  if (home.id === 'restart-test') { sent.push({ home, text, marker }); return { sent: true, title: home.title }; }
   const next = wakeScript.shift() || 'ok';
   if (next !== 'ok') { const soft = ['busy', 'owner_draft', 'not_open'].includes(next); throw Object.assign(new Error('stand-in: ' + next), { code: next, soft }); }
   sent.push({ home, text, marker }); return { sent: true, title: home.title };
@@ -76,13 +81,13 @@ app.whenReady().then(async () => {
 
     // 3) the exact conversation cannot be opened: nothing else is tried, the owner is told
     wakeScript = ['wrong_conversation', 'wrong_conversation', 'wrong_conversation'];
-    const before = sent.length;
+    const plain = () => sent.filter(x => x.home.id !== 'restart-test').length, before = plain();
     r = await call('wake_me', { seconds: 1, then: 'never mind' });
     const id3 = r.data.watching;
     for (let i = 0; i < 3; i++) { await until(async () => (byId(id3).tries || 0) > i, 10000); if (byId(id3).status === 'retry') byId(id3).retryAt = Date.now(); }
     await until(async () => byId(id3).status === 'wake_failed', 10000);
     ok('conversation not found: after 3 tries it is reported as failed', byId(id3).status === 'wake_failed' && /stand-in/.test(byId(id3).lastError), JSON.stringify(byId(id3)));
-    ok('…and no message went anywhere else (no website, no new chat)', sent.length === before);
+    ok('…and no message went anywhere else (no website, no new chat)', plain() === before);
 
     // 4) MiniNet cannot tell which conversation → no wake-up is set at all (no guessing)
     findFails = 'Claude Desktop is showing the conversation "Other", but this call is not visible there, so MiniNet will not guess.';
@@ -100,11 +105,11 @@ app.whenReady().then(async () => {
     // 6) website chats are not used any more
     r = await call('wake_me', { seconds: 1, then: 'x', chat_url: 'https://chatgpt.com/c/abc' }, 'ChatGPT');
     ok('a website chat address is refused', r.err && /never a website/.test(r.t), r.t);
-    const sentBefore = sent.length;
+    const sentBefore = plain();
     r = await call('wake_me', { seconds: 1, then: 'tell the owner' }, 'ChatGPT');
     const id6 = r.data.watching;
     await until(async () => byId(id6).status === 'waiting_for_ai', 10000);
-    ok('an AI with no desktop conversation is kept in the list for the owner, nothing is typed anywhere', byId(id6).status === 'waiting_for_ai' && sent.length === sentBefore, JSON.stringify(byId(id6)));
+    ok('an AI with no desktop conversation is kept in the list for the owner, nothing is typed anywhere', byId(id6).status === 'waiting_for_ai' && plain() === sentBefore, JSON.stringify(byId(id6)));
 
     // 7) missions remember their conversation for keep-going wake-ups
     r = await call('mission_start', { goal: 'Make the promo video', success_criteria: ['The video is in Downloads'] });
@@ -122,6 +127,8 @@ app.whenReady().then(async () => {
     if (w2) w2.retryAt = Date.now();
     ok('keep-going: a waiting wake-up is dropped once the mission is finished', !!(await until(async () => w2 && w2.status === 'cancelled', 10000)), w2 && JSON.stringify(w2));
     wakeScript = [];
+    const rs = sent.find(x => x.home.id === 'restart-test');
+    ok('restart: a mission running when MiniNet closed carries on, and its AI is woken in its own conversation', rs && rs.text.includes('your mission #20261202-aaaaaa'), JSON.stringify(sent.map(x => x.home.id)));
     const keep = agent._wake._test;
     ok('helpers are still restarted, Orbit still written to', keep.channelFor('Orbit · Helper 2').kind === 'helper' && keep.channelFor('Orbit').kind === 'orbit');
   } catch (e) { console.log('ERROR', e.stack); fail++; }
