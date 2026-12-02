@@ -1125,14 +1125,6 @@ function codexStart(prompt, a = {}) {
     codexSend({ type: 'end', code, limit: hitLimit, error: code ? (tail || 'Codex stopped (code ' + code + ')') : '' }); resolveRun({ ok: !code, error: code ? tail : '' }); });
   });
 }
-// Wake-ups for Codex: wait while Codex is busy, then resume its newest session with the wake-up message
-async function codexWake(text) {
-  for (let i = 0; i < 120 && codexRun.proc; i++) await new Promise(r => setTimeout(r, 5000));
-  if (codexRun.proc) throw new Error('Codex is still busy after 10 minutes');
-  if (!fs.existsSync(codexExe()) && codexExe() !== 'codex') throw new Error('Codex is not installed on this computer');
-  codexStart(text, { last: true }).then(r => { if (!r.ok) startLog('Codex wake-up ended with an error: ' + String(r.error || '').slice(0, 200)); });
-  return true;
-}
 ipcMain.handle('codex', async (e, op, a = {}) => {
   if (op === 'status') { try { codexRun.thread = codexRun.thread || fs.readFileSync(path.join(codexDir(), '.mininet-thread'), 'utf8').trim() || null; } catch {} return { running: !!codexRun.proc, thread: codexRun.thread, exe: codexExe(), dir: codexDir() }; }
   if (op === 'new') { codexRun.thread = null; try { fs.unlinkSync(path.join(codexDir(), '.mininet-thread')); } catch {} return true; }
@@ -1237,8 +1229,7 @@ app.whenReady().then(async () => {
     popups: () => popupList(),
     mail,
     quit: () => { tunnelLog('closing for update/restart'); setTimeout(() => app.quit(), 200); },
-    relaySetup: () => relaySetup(),
-    codexWake
+    relaySetup: () => relaySetup()
   });
   startLog('AI control ready on port ' + agent.getConfig().port);
   // AI apps set up before the data folder moved (e.g. Codex) still read the old settings file: keep those copies current

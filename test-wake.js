@@ -1,38 +1,45 @@
-// Headless end-to-end test of wake-ups: fake AI chat sites are served under their real addresses (claude.ai, chatgpt.com,
-// gemini.google.com) and MiniNet must type the wake-up into the right chat box and send it.
+// Headless end-to-end test of wake-ups inside MiniNet, with the desktop apps replaced by a stand-in (the real Claude
+// Desktop / Codex Desktop are tested live on Windows). Checks: an AI in a desktop app is bound to its exact
+// conversation when it asks to be woken, the wake-up goes only there (never a website or a new chat), busy apps and
+// owner drafts are waited out, failures are reported, the AI's answer is recorded, and website chats are not used.
 const path = require('path'); process.chdir(__dirname);
-const fs = require('fs'), http = require('http'), https = require('https');
+const fs = require('fs'), http = require('http');
 const { app } = require('electron'); app.disableHardwareAcceleration();
-const CERT = process.env.WAKE_CERT_DIR || '/tmp/claude-0/wcert';
-app.commandLine.appendSwitch('host-resolver-rules', 'MAP claude.ai 127.0.0.1:8443, MAP chatgpt.com 127.0.0.1:8443, MAP gemini.google.com 127.0.0.1:8443');
-app.commandLine.appendSwitch('ignore-certificate-errors'); app.commandLine.appendSwitch('no-proxy-server');
+app.commandLine.appendSwitch('no-proxy-server');
 const PROF = '/tmp/claude-0/mn-wake-profile'; fs.rmSync(PROF, { recursive: true, force: true }); fs.mkdirSync(PROF, { recursive: true });
 app.setPath('userData', PROF);
+
+// ---- stand-in for the desktop apps ----
+const desk = require('./desktop-wake');
+const sent = [], finds = [];
+let findFails = null, wakeScript = [];   // next results for desk.wake: 'ok' | error code
+desk.find = async (appName, link, key) => {
+  finds.push({ appName, link, key });
+  if (findFails) throw new Error(findFails);
+  if (appName === 'claude') return { home: desk.claudeHome(link || 'https://claude.ai/chat/aaaaaaaa-1111-2222-3333-444444444444', 'Test conversation - Claude'), how: link ? 'the link you gave' : 'the conversation Claude Desktop is showing' };
+  return { home: { ...desk.codexHome('01a1985f-6af0-7a23-8a1a-46eb00b9d37b'), title: 'Check MiniNet browser capabilities' }, how: 'session file' };
+};
+desk.wake = async (home, text, marker) => {
+  const next = wakeScript.shift() || 'ok';
+  if (next !== 'ok') { const soft = ['busy', 'owner_draft', 'not_open'].includes(next); throw Object.assign(new Error('stand-in: ' + next), { code: next, soft }); }
+  sent.push({ home, text, marker }); return { sent: true, title: home.title };
+};
+desk.answer = async (home, marker) => { await new Promise(r => setTimeout(r, 1500)); return { ok: true, reply: 'Carrying on: ' + marker }; };
+
 require('./main.js'); const agent = require('./agent');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-let pass = 0, fail = 0; const ok = (n, c, extra) => { console.log((c ? 'PASS ' : 'FAIL ') + n + (!c && extra ? '  → ' + String(extra).slice(0, 400) : '')); c ? pass++ : fail++; };
-const CHAT = (sendByButton) => `<!doctype html><title>chat</title><style>body{margin:0;font:15px sans-serif;height:100vh} #side{position:absolute;top:10px;left:10px;width:200px} #msgs{padding:20px 240px} #bar{position:fixed;bottom:20px;left:240px;right:40px;display:flex;gap:6px}
-  #box{flex:1;min-height:40px;border:1px solid #888;padding:8px} textarea#box{font:15px sans-serif}</style>
-  <div id=side><input placeholder="Search chats" style="width:180px"></div><div id=msgs></div>
-  <div id=bar>${sendByButton ? '<textarea id=box placeholder="Message ChatGPT"></textarea><button aria-label="Send prompt" id=send>↑</button>' : '<div id=box contenteditable=true role=textbox></div>'}</div>
-  <script>const box=document.getElementById('box');const val=()=>box.tagName==='TEXTAREA'?box.value:box.innerText;const clear=()=>{if(box.tagName==='TEXTAREA')box.value='';else box.innerHTML='';};
-  const send=()=>{const v=val().trim();if(!v)return;const d=document.createElement('div');d.className='me';d.textContent='YOU: '+v;document.getElementById('msgs').appendChild(d);clear();document.title='sent';};
-  ${sendByButton ? "document.getElementById('send').onclick=send;" : "box.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});"}</script>`;
-const PAGES = {
-  '/chat/test1': CHAT(false), '/code/session_TEST': CHAT(false), '/c/abc': CHAT(true), '/app': `<!doctype html><title>Sign in</title><p>Sign in to continue</p><a href="#">Sign in</a>`,
-  '/flow.html': `<!doctype html><title>Flow</title><div id=s>Generating your video 10%</div><script>let p=10;const t=setInterval(()=>{p+=30;document.getElementById('s').textContent=p<100?'Generating your video '+p+'%':'Your video is ready — Download';if(p>=100)clearInterval(t);},2000);</script>`
-};
-const handler = (req, res) => { const b = PAGES[req.url.split('?')[0]]; res.writeHead(b ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(b || 'nf'); };
-http.createServer(handler).listen(8898, '127.0.0.1');
-https.createServer({ key: fs.readFileSync(path.join(CERT, 'key.pem')), cert: fs.readFileSync(path.join(CERT, 'cert.pem')) }, handler).listen(8443, '127.0.0.1');
+let pass = 0, fail = 0; const ok = (n, c, extra) => { console.log((c ? 'PASS ' : 'FAIL ') + n + (!c && extra ? '  → ' + String(extra).slice(0, 500) : '')); c ? pass++ : fail++; };
+const PAGES = { '/flow.html': `<!doctype html><title>Flow</title><div id=s>Generating your video 10%</div><script>let p=10;const t=setInterval(()=>{p+=30;document.getElementById('s').textContent=p<100?'Generating your video '+p+'%':'Your video is ready — Download';if(p>=100)clearInterval(t);},1500);</script>` };
+http.createServer((req, res) => { const b = PAGES[req.url.split('?')[0]]; res.writeHead(b ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(b || 'nf'); }).listen(8898, '127.0.0.1');
 async function call(name, args = {}, as = 'Claude') {
   const c = agent.getConfig();
   const r = await fetch(`http://127.0.0.1:${c.port}/api/tools/${name}`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + c.token, 'x-agent-name': as }, body: JSON.stringify(args) });
   const j = await r.json(); const t = ((j.content || []).filter(x => x.type === 'text').map(x => x.text).join('\n')) || j.error || '';
   let data = null; try { data = JSON.parse(t); } catch {} return { err: !j.ok, t, data };
 }
-async function until(fn, ms) { const end = Date.now() + ms; while (Date.now() < end) { const v = await fn().catch(() => null); if (v) return v; await sleep(500); } return null; }
-async function tabText(urlPart) { const tabs = (await call('list_tabs')).data || []; const t = tabs.find(x => String(x.url).includes(urlPart)); if (!t) return ''; return (await call('read_text', { tab: t.id })).t; }
+async function until(fn, ms) { const end = Date.now() + ms; while (Date.now() < end) { const v = await fn().catch(() => null); if (v) return v; await sleep(400); } return null; }
+const W = () => agent._wake._test.watches();
+const byId = id => W().find(w => w.id === id);
 
 app.whenReady().then(async () => {
   try {
@@ -41,30 +48,69 @@ app.whenReady().then(async () => {
     const tools = (await (await fetch(`http://127.0.0.1:${agent.getConfig().port}/api/tools`, { headers: { authorization: 'Bearer ' + agent.getConfig().token } })).json()).map(t => t.name);
     ok('wake tools are offered to AIs', ['wake_me', 'wake_list', 'wake_cancel'].every(n => tools.includes(n)), tools.join(','));
     const flow = (await call('open_tab', { url: 'http://127.0.0.1:8898/flow.html' })).data.opened;
-    // 1) Claude: wake me when the video is ready, in my chat
-    let r = await call('wake_me', { tab: flow, gone: 'Generating', then: 'Download the video and put it in CapCut', chat_url: 'https://claude.ai/chat/test1' });
-    ok('Claude asks to be woken when "Generating" is gone', r.data && r.data.watching, r.t);
-    const woke = await until(async () => { const l = (await call('wake_list')).data; return l && l[0].status === 'woke' ? l[0] : null; }, 40000);
-    ok('MiniNet woke Claude once the video was ready', !!woke, JSON.stringify((await call('wake_list')).data));
-    const ctext = await until(async () => { const t = await tabText('claude.ai/chat/test1'); return /YOU: ⏰ MiniNet wake-up for Claude/.test(t) ? t : null; }, 15000);
-    ok('the wake-up was typed into Claude\'s chat and SENT', !!ctext, await tabText('claude.ai'));
-    ok('it carries Claude\'s note', /Download the video and put it in CapCut/.test(ctext || ''));
-    // 2) next time Claude's chat is remembered; Claude Code session links work too
-    r = await call('wake_me', { seconds: 2, then: 'check the upload', chat_url: 'https://claude.ai/code/session_TEST' });
-    ok('Claude Code session link accepted', r.data && /code\/session_TEST/.test(r.data.wake_by), r.t);
-    ok('the Claude Code session got its wake-up', !!(await until(async () => /YOU: ⏰ MiniNet wake-up/.test(await tabText('session_TEST')), 25000)));
-    // 3) ChatGPT: a site where Enter does not send — MiniNet presses the Send button
-    r = await call('wake_me', { seconds: 2, then: 'tell the owner', chat_url: 'https://chatgpt.com/c/abc' }, 'ChatGPT');
-    ok('ChatGPT asks to be woken', r.data && r.data.watching, r.t);
-    ok('ChatGPT\'s wake-up was sent with the Send button', !!(await until(async () => /YOU: ⏰ MiniNet wake-up for ChatGPT/.test(await tabText('chatgpt.com/c/abc')), 25000)), JSON.stringify((await call('wake_list', {}, 'ChatGPT')).data) + ' | ' + (await tabText('chatgpt.com')).slice(0, 300));
-    // 4) Gemini: not signed in → MiniNet says so and tries again later
-    r = await call('wake_me', { seconds: 1, then: 'x', chat_url: 'https://gemini.google.com/app' }, 'Gemini');
-    const g = await until(async () => { const l = (await call('wake_list', {}, 'Gemini')).data; return l && l[0].status === 'retry' ? l[0] : null; }, 70000);
-    ok('a chat without a message box is reported and retried', !!g && /message box|signed in/.test(g.problem || ''), JSON.stringify((await call('wake_list', {}, 'Gemini')).data));
-    // 5) safety
-    r = await call('wake_me', { seconds: 1, then: 'x', chat_url: 'https://example.com/forum' });
-    ok('will not post on non-AI sites', r.err && /AI chat site/.test(r.t), r.t);
-  } catch (e) { ok('test crashed', false, e.stack); }
-  console.log(`\n${pass} passed, ${fail} failed`);
-  app.exit(fail ? 1 : 0);
+
+    // 1) Claude Desktop: wake me when the video is ready — bound to the exact conversation it is in
+    let r = await call('wake_me', { tab: flow, gone: 'Generating', then: 'Download the video and put it in CapCut' });
+    ok('Claude: wake-up set and bound to its own Claude Desktop conversation', !r.err && r.data.your_conversation && r.data.your_conversation.link === 'claude://claude.ai/chat/aaaaaaaa-1111-2222-3333-444444444444' && /Claude Desktop app/.test(r.data.wake_by), r.t);
+    ok('Claude: MiniNet looked for the conversation with this call', finds.length === 1 && finds[0].appName === 'claude' && /CapCut/.test(finds[0].key), JSON.stringify(finds));
+    const id1 = r.data.watching;
+    const s1 = await until(async () => sent.find(x => x.text.includes('#' + id1 + ',')), 20000);
+    ok('Claude: woken in exactly that conversation when the page changed', s1 && s1.home.link === 'claude://claude.ai/chat/aaaaaaaa-1111-2222-3333-444444444444', JSON.stringify(sent));
+    ok('Claude: the wake-up says it is from MiniNet, carries the note and a unique marker', s1 && /written into this conversation by MiniNet/.test(s1.text) && s1.text.includes('Download the video and put it in CapCut') && s1.text.includes(s1.marker) && /ref [0-9a-f]{6}/.test(s1.marker), s1 && s1.text);
+    const ans = await until(async () => byId(id1).answer === 'answered' && byId(id1), 10000);
+    ok('Claude: its answer after waking is recorded', ans && ans.reply.includes(s1.marker), JSON.stringify(byId(id1)));
+    const list = (await call('wake_list')).data;
+    ok('wake_list shows how it was woken and the answer', list[0].status === 'woke' && /sent the wake-up there/.test(list[0].how) && list[0].answer === 'answered', JSON.stringify(list[0]));
+
+    // 2) busy app / owner draft are waited out, not counted as failures
+    wakeScript = ['busy', 'owner_draft'];
+    r = await call('wake_me', { seconds: 1, then: 'check the upload' });
+    const id2 = r.data.watching;
+    await until(async () => byId(id2).waitingOn === 'busy', 10000);
+    ok('busy app: MiniNet waits and tries again (not a failure)', byId(id2).status === 'retry' && !byId(id2).tries, JSON.stringify(byId(id2)));
+    byId(id2).retryAt = Date.now();
+    await until(async () => byId(id2).waitingOn === 'owner_draft', 10000);
+    ok('owner draft in the message box: MiniNet waits, never overwrites it', byId(id2).status === 'retry' && !byId(id2).tries);
+    byId(id2).retryAt = Date.now();
+    ok('then it is delivered to the same conversation', !!(await until(async () => byId(id2).status === 'woke', 10000)) && sent[sent.length - 1].home.app === 'claude');
+
+    // 3) the exact conversation cannot be opened: nothing else is tried, the owner is told
+    wakeScript = ['wrong_conversation', 'wrong_conversation', 'wrong_conversation'];
+    const before = sent.length;
+    r = await call('wake_me', { seconds: 1, then: 'never mind' });
+    const id3 = r.data.watching;
+    for (let i = 0; i < 3; i++) { await until(async () => (byId(id3).tries || 0) > i, 10000); if (byId(id3).status === 'retry') byId(id3).retryAt = Date.now(); }
+    await until(async () => byId(id3).status === 'wake_failed', 10000);
+    ok('conversation not found: after 3 tries it is reported as failed', byId(id3).status === 'wake_failed' && /stand-in/.test(byId(id3).lastError), JSON.stringify(byId(id3)));
+    ok('…and no message went anywhere else (no website, no new chat)', sent.length === before);
+
+    // 4) MiniNet cannot tell which conversation → no wake-up is set at all (no guessing)
+    findFails = 'Claude Desktop is showing the conversation "Other", but this call is not visible there, so MiniNet will not guess.';
+    const n = W().length;
+    r = await call('wake_me', { seconds: 5, then: 'x' });
+    ok('unknown conversation: wake_me refuses instead of guessing', r.err && /No wake-up was set/.test(r.t) && W().length === n, r.t);
+    findFails = null;
+
+    // 5) Codex Desktop
+    r = await call('wake_me', { seconds: 1, then: 'run the tests again' }, 'Codex');
+    ok('Codex: bound to its Codex Desktop thread', !r.err && r.data.your_conversation.link === 'codex://threads/01a1985f-6af0-7a23-8a1a-46eb00b9d37b', r.t);
+    const id5 = r.data.watching;
+    ok('Codex: woken in that thread', !!(await until(async () => sent.find(x => x.text.includes('#' + id5 + ',') && x.home.app === 'codex'), 15000)));
+
+    // 6) website chats are not used any more
+    r = await call('wake_me', { seconds: 1, then: 'x', chat_url: 'https://chatgpt.com/c/abc' }, 'ChatGPT');
+    ok('a website chat address is refused', r.err && /never a website/.test(r.t), r.t);
+    const sentBefore = sent.length;
+    r = await call('wake_me', { seconds: 1, then: 'tell the owner' }, 'ChatGPT');
+    const id6 = r.data.watching;
+    await until(async () => byId(id6).status === 'waiting_for_ai', 10000);
+    ok('an AI with no desktop conversation is kept in the list for the owner, nothing is typed anywhere', byId(id6).status === 'waiting_for_ai' && sent.length === sentBefore, JSON.stringify(byId(id6)));
+
+    // 7) missions remember their conversation for keep-going wake-ups
+    r = await call('mission_start', { goal: 'Make the promo video', success_criteria: ['The video is in Downloads'] });
+    ok('mission_start binds the mission to the AI\'s conversation', /Claude Desktop app/.test(r.data.keep_going) && finds[finds.length - 1].key === 'Make the promo video', r.t);
+    const keep = agent._wake._test;
+    ok('helpers are still restarted, Orbit still written to', keep.channelFor('Orbit · Helper 2').kind === 'helper' && keep.channelFor('Orbit').kind === 'orbit');
+  } catch (e) { console.log('ERROR', e.stack); fail++; }
+  console.log(`\n${pass} passed, ${fail} failed`); app.exit(fail ? 1 : 0);
 });
