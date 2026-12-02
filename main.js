@@ -309,8 +309,59 @@ function registerPopup(pw) {
   const id = ++popupSeq; popups.set(id, pw);
   try { pw.setMenu(null); } catch {}
   pw.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  guardGoogleSignIn(pw.webContents);
   pw.on('closed', () => popups.delete(id));
   win && win.webContents.send('agent-event', { type: 'popup', id });
+}
+// "Sign in with Google" on another site (GitHub, Render, CapCut…): the site sends the page to Google's authorize
+// address first. MiniNet remembers it, so after the password is typed in the clean window the site's sign-in can be
+// started again in the same tab / pop-up — now already signed in to Google, it just goes through (account chooser).
+const googleAuthStart = new Map();   // webContents id -> Google authorize URL that started the current sign-in
+const GOOGLE_AUTHORIZE = /^https:\/\/accounts\.google\.com\/(o\/oauth2\/|signin\/oauth(?!\/.*consent)|AccountChooser|gsi\/select)/i;
+function guardGoogleSignIn(wc) {
+  // Typing a Google email or password happens in the clean sign-in window (Google refuses it inside a tab or pop-up)
+  wc.on('did-start-navigation', (ev, posUrl, inPlace, posMain) => {
+    const url = ev.url || posUrl, isMain = ev.isMainFrame != null ? ev.isMainFrame : posMain;
+    if (!isMain || ev.isSameDocument || inPlace) return;
+    if (GOOGLE_AUTHORIZE.test(url)) { googleAuthStart.set(wc.id, url); return; }
+    if (!needsCleanGoogleSignIn(url)) return;
+    // never change the page inside this event (Electron crashes): do it right after
+    setImmediate(async () => {
+      if (wc.isDestroyed()) return;
+      // which Google account the owner picked (the address in Google's own link, or the account row just clicked on
+      // the "Choose an account" page that is still showing), so the sign-in window can fill the email in for them
+      let hint = '';
+      try { const q = new URL(url).searchParams; hint = q.get('Email') || q.get('login_hint') || q.get('identifier') || ''; } catch {}
+      if (!hint) { try { hint = new URL(googleAuthStart.get(wc.id) || 'x:').searchParams.get('login_hint') || ''; } catch {} }
+      if (!hint) {
+        hint = await Promise.race([
+          wc.executeJavaScript(`(function(){ var a = document.activeElement; a = a && a.closest ? a.closest('[data-identifier]') : null; return a ? a.getAttribute('data-identifier') : ''; })()`, false).catch(() => ''),
+          new Promise(r => setTimeout(() => r(''), 400)),
+        ]);
+      }
+      if (!/^[^\s@<>"']+@[^\s@<>"']+\.[a-z]{2,}$/i.test(String(hint || ''))) hint = '';
+      if (wc.isDestroyed()) return;
+      try { wc.stop(); } catch {}
+      // a plain note in the tab (going back could land on another sign-in page and loop)
+      wc.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent('<title>Google sign-in</title><body style="font:16px system-ui;padding:40px;color:#333"><h2>Sign in in the Google window</h2><p>A separate Google sign-in window has opened. Type your email and password there. When you are signed in, this page carries on with the sign-in by itself.</p></body>')).catch(() => {});
+      openGoogleSignIn(url, wc, hint).catch(e => startLog('ERROR Google sign-in window ' + e.message));
+    });
+  });
+  wc.once('destroyed', () => googleAuthStart.delete(wc.id));
+}
+// where to send the tab / pop-up once the owner is signed in to Google in the clean window
+function afterGoogleSignIn(fromUrl, fromWc) {
+  const start = googleAuthStart.get(fromWc.id);
+  if (start) return start;                                           // the site's own sign-in, started again
+  try {
+    const c = new URL(fromUrl).searchParams.get('continue');
+    if (c && /^https:\/\//i.test(c) && !needsCleanGoogleSignIn(c) && !/\/signin\/oauth\/.*consent|[?&]part=/i.test(c)) return c;   // never a one-time Google step
+  } catch {}
+  try {   // back to the site page the sign-in started from
+    const h = fromWc.navigationHistory;
+    for (let i = h.length() - 1; i >= 0; i--) { const u = h.getEntryAtIndex(i).url; if (/^https?:/i.test(u) && !/^https:\/\/accounts\.google\.com\//i.test(u)) return u; }
+  } catch {}
+  return 'https://mail.google.com/mail/';
 }
 function popupList() { return [...popups.entries()].filter(([, w]) => !w.isDestroyed()).map(([id, w]) => ({ id, wcId: w.webContents.id, url: w.webContents.getURL(), title: w.webContents.getTitle() || 'Sign-in window', active: false, loading: w.webContents.isLoading(), popup: true })); }
 
@@ -348,7 +399,28 @@ async function copyGoogleCookies(from, to, { prune = false } = {}) {
   try { await to.cookies.flushStore(); } catch {}
   return n;
 }
-async function openGoogleSignIn(fromUrl, fromWc) {
+// A fingerprint of Google's signed-in cookies (never logged): it changes only when Google actually signs an account in
+const GOOGLE_AUTH_COOKIE = /^(SID|HSID|SSID|LSID|__Secure-1PSID|__Secure-3PSID|__Host-1PLSID|__Host-3PLSID)$/;
+async function googleAuthPrint(sess) {
+  try {
+    const cs = (await sess.cookies.get({})).filter(c => GOOGLE_AUTH_COOKIE.test(c.name) && GOOGLE_COOKIE_DOMAIN.test(String(c.domain || '').replace(/^\./, '')));
+    return require('crypto').createHash('sha256').update(cs.map(c => c.name + '@' + c.domain + '=' + c.value).sort().join(';')).digest('hex');
+  } catch { return ''; }
+}
+// Only ONE sign-in window, even when a page asks for it twice in a row (a second window used to clear the first
+// window's sign-in while the owner was typing in it, so a correct password could fail).
+let gsignOpening = null;
+function openGoogleSignIn(fromUrl, fromWc, hint) {
+  if (gsignWin && !gsignWin.isDestroyed()) { gsignWin.show(); gsignWin.focus(); return Promise.resolve(); }
+  if (gsignOpening) return gsignOpening;
+  gsignOpening = openGoogleSignInNow(fromUrl, fromWc, hint).finally(() => { gsignOpening = null; });
+  return gsignOpening;
+}
+// Which step of Google's sign-in the window is on — page names only, never what is typed (for the start log)
+function gsignStep(u) {
+  try { const x = new URL(u); if (!/google\.com$/.test(x.hostname)) return x.hostname; return x.hostname.replace('.google.com', '') + x.pathname.replace(/\/[A-Za-z0-9_-]{20,}/g, '/…'); } catch { return '?'; }
+}
+async function openGoogleSignInNow(fromUrl, fromWc, hint) {
   let cont = 'https://mail.google.com/mail/';
   try { const c = new URL(fromUrl).searchParams.get('continue'); if (c && /^https:\/\//i.test(c) && !needsCleanGoogleSignIn(c)) cont = c; } catch {}
   if (gsignWin && !gsignWin.isDestroyed()) { gsignWin.show(); gsignWin.focus(); return; }
@@ -360,31 +432,79 @@ async function openGoogleSignIn(fromUrl, fromWc) {
   const plat = process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64' : process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'X11; Linux x86_64';
   clean.setUserAgent(`Mozilla/5.0 (${plat}) AppleWebKit/537.36 (KHTML, like Gecko) MiniNetBrowser/${app.getVersion()} Chrome/${process.versions.chrome} Electron/${process.versions.electron} Safari/537.36`);
   const nIn = await copyGoogleCookies(main, clean);
+  const before = await googleAuthPrint(clean);
   startLog('Google sign-in window opened (' + nIn + ' Google cookies copied in)');
   const parent = win && !win.isDestroyed() && win.isVisible() ? win : undefined;
   const w = gsignWin = new BrowserWindow({ width: 520, height: 720, parent, autoHideMenuBar: true, backgroundColor: '#ffffff', title: 'Add a Google account — MiniNet',
     webPreferences: { partition: GSIGN_PART, contextIsolation: true, sandbox: true } });
   w.webContents.setWindowOpenHandler(() => ({ action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, webPreferences: { partition: GSIGN_PART, contextIsolation: true, sandbox: true } } }));
-  let done = false;
-  const check = async u => {
-    if (done) return;
-    let h = ''; try { h = new URL(u).hostname; } catch {}
-    if (!h || /^(accounts\.google\.com|accounts\.youtube\.com|gds\.google\.com)$/i.test(h) || h.endsWith('.gstatic.com')) return;   // still signing in
-    done = true;   // Google sent the window on to the next page: signed in
+  // A website's "Sign in with Google" runs WHOLE in this window: Google asks for the password again (to confirm it is
+  // really the owner) for websites more often than for its own pages, and only this window can answer that — a tab
+  // would just ask again, round and round. Google's answer for the website (its sign-in link with a one-time code)
+  // is then handed, unused, to the tab or pop-up the website started in.
+  const siteAuth = fromWc && !fromWc.isDestroyed() ? googleAuthStart.get(fromWc.id) : null;
+  let done = false, checking = false;
+  const finish = async (how) => {
+    done = true;
     const nBack = await copyGoogleCookies(clean, main, { prune: true });
-    startLog('Google sign-in finished (' + nBack + ' Google cookies copied back to MiniNet)');
+    startLog('Google sign-in finished, ' + how + ' (' + nBack + ' Google cookies copied back to MiniNet)');
     saveSessionCookies().catch(() => {});
     if (!w.isDestroyed()) w.close();
-    if (fromWc && !fromWc.isDestroyed()) fromWc.loadURL(cont).catch(() => {});
     for (const t of webContents.getAllWebContents()) {   // open Google pages pick up the new account
       if (t === fromWc || t.getType() !== 'webview' || t.isDestroyed()) continue;
       try { if (/^https:\/\/[^/]*\.google\.com\//i.test(t.getURL())) t.reload(); } catch {}
     }
     win && !win.isDestroyed() && win.webContents.send('agent-event', { type: 'google-signin', ok: true });
   };
-  w.webContents.on('did-navigate', (e, u) => check(u));
-  w.on('closed', () => { if (gsignWin === w) gsignWin = null; if (!done) startLog('Google sign-in window closed before signing in'); });
-  w.loadURL('https://accounts.google.com/AddSession?continue=' + encodeURIComponent(cont));
+  const check = async u => {
+    if (done || checking) return;
+    let h = ''; try { h = new URL(u).hostname; } catch {}
+    if (!h || /^(accounts\.google\.com|accounts\.youtube\.com|gds\.google\.com)$/i.test(h) || h.endsWith('.gstatic.com')) return;   // still signing in
+    if (siteAuth && !/(^|\.)(google\.com|youtube\.com|gstatic\.com|googleusercontent\.com)$/i.test(h)) {
+      // Google is sending the owner back to the website with its answer: give that answer to the website's page
+      await finish('answer handed to ' + h);
+      googleAuthStart.delete(fromWc.id);
+      if (!fromWc.isDestroyed()) fromWc.loadURL(u).catch(() => {});
+      return;
+    }
+    // Google sent the window on to another page. That is NOT proof of a sign-in (a "Too many failed attempts" or help
+    // page can lead out too): only Google's own sign-in cookies changing is
+    checking = true;
+    const signedIn = (await googleAuthPrint(clean)) !== before;
+    checking = false;
+    if (!signedIn) {
+      startLog('Google sign-in: the window left Google for ' + gsignStep(u) + ' but no account was signed in — the window stays open');
+      if (!w.isDestroyed() && !/(^|\.)google\.com$/i.test(h)) w.loadURL('https://accounts.google.com/AddSession' + (hint ? '?Email=' + encodeURIComponent(hint) : '')).catch(() => {});
+      return;
+    }
+    await finish('account signed in');   // signed in
+    if (fromWc && !fromWc.isDestroyed()) { const next = afterGoogleSignIn(fromUrl, fromWc); googleAuthStart.delete(fromWc.id); startLog('Google sign-in: carrying on in the page at ' + gsignStep(next)); fromWc.loadURL(next).catch(() => {}); }
+  };
+  w.webContents.on('did-navigate', (e, u) => { startLog('Google sign-in step: ' + gsignStep(u)); check(u); });
+  // a site's sign-in answer (its callback page, with a one-time code) must not be used up inside this window:
+  // stop there and hand it to the tab / pop-up, which holds the website's own cookies
+  const leaving = (e, u) => { let h = ''; try { h = new URL(u).hostname; } catch {} if (h && !/(^|\.)(google\.com|youtube\.com|gstatic\.com|googleusercontent\.com)$/i.test(h)) { e.preventDefault(); check(u); } };
+  w.webContents.on('will-redirect', leaving);
+  w.webContents.on('will-navigate', leaving);
+  let lastStep = '';
+  w.webContents.on('did-navigate-in-page', (e, u, isMain) => { const st = gsignStep(u); if (isMain && st !== lastStep) { lastStep = st; startLog('Google sign-in step: ' + st); said(); } });
+  // Google's "couldn't sign you in" pages: note what Google said (its message, never the owner's typing)
+  const said = () => setTimeout(() => { if (!w.isDestroyed()) w.webContents.executeJavaScript(`(document.querySelector('h1') ? document.querySelector('h1').innerText : '') + ' | ' + ([...document.querySelectorAll('[aria-live], [role=alert], .o6cuMc, .Ekjuhf')].map(e => e.innerText).filter(Boolean).join(' / ')).slice(0, 200)`, false)
+      .then(t => { if (t && t.replace(/[ |]/g, '')) startLog('Google sign-in page says: ' + t); }).catch(() => {}); }, 1500);
+  w.webContents.on('did-finish-load', said);
+  // let MiniNet's own tools read this window through Windows accessibility (for diagnosing sign-in problems)
+  try { app.setAccessibilitySupportEnabled(true); } catch {}
+  w.on('closed', () => { if (gsignWin === w) gsignWin = null; if (!done) startLog('Google sign-in window closed before signing in'); try { app.setAccessibilitySupportEnabled(false); } catch {} });
+  if (hint) startLog('Google sign-in: the account chosen in the page is filled in for the owner');
+  if (siteAuth) {
+    let first = siteAuth;
+    try { const x = new URL(siteAuth); if (hint && !x.searchParams.get('login_hint')) x.searchParams.set('login_hint', hint); first = x.toString(); } catch {}
+    let site = '?'; try { site = new URL(new URL(siteAuth).searchParams.get('redirect_uri')).hostname; } catch {}
+    startLog('Google sign-in: the website sign-in for ' + site + ' runs in the window');
+    w.loadURL(first);
+    return;
+  }
+  w.loadURL('https://accounts.google.com/AddSession?' + (hint ? 'Email=' + encodeURIComponent(hint) + '&' : '') + 'continue=' + encodeURIComponent(/^https:\/\/[^/]*\.google\.com\//i.test(cont) && !/\/signin\/oauth|[?&]part=/i.test(cont) ? cont : 'https://myaccount.google.com/'));
 }
 
 /* ---------------- page views (tabs) ---------------- */
@@ -410,19 +530,7 @@ app.on('web-contents-created', (e, wc) => {
   wc.on('dom-ready', () => injectExtensions(wc));
   wc.on('did-navigate-in-page', (ev, url, isMain) => { if (isMain && /mininet\/MiniNet\.html/.test(url)) injectExtensions(wc); });
 
-  // Typing a Google email or password happens in the clean sign-in window (Google refuses it inside a tab)
-  wc.on('did-start-navigation', (ev, posUrl, inPlace, posMain) => {
-    const url = ev.url || posUrl, isMain = ev.isMainFrame != null ? ev.isMainFrame : posMain;
-    if (!isMain || ev.isSameDocument || inPlace || !needsCleanGoogleSignIn(url)) return;
-    // never change the page inside this event (Electron crashes): do it right after
-    setImmediate(() => {
-    if (wc.isDestroyed()) return;
-    try { wc.stop(); } catch {}
-    // a plain note in the tab (going back could land on another sign-in page and loop)
-    wc.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent('<title>Google sign-in</title><body style="font:16px system-ui;padding:40px;color:#333"><h2>Sign in in the Google window</h2><p>A separate Google sign-in window has opened. Type your email and password there. This tab moves on by itself when you are signed in.</p></body>')).catch(() => {});
-    openGoogleSignIn(url, wc).catch(e => startLog('ERROR Google sign-in window ' + e.message));
-    });
-  });
+  guardGoogleSignIn(wc);
 
   // Pages inside tabs can never get into the browser's own files
   wc.on('will-navigate', (ev, url) => {
