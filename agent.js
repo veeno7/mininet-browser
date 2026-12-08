@@ -196,6 +196,24 @@ async function pointFor(wc, { ref, selector, x, y, text: label }) {
   if (best) { if (best.inFrame) await fjs(best.frame, LOCATE_JS(ref, selector, label)).catch(() => {}); return best; }
   throw new Error(ref != null ? `No element [${ref}] — take a new snapshot, the page may have changed.` : selector ? `Nothing matches selector ${selector}` : `No visible element with text "${label}". If it is a field that only appears after clicking something (a search icon, a menu), click that first; otherwise take a snapshot and use a [ref].`);
 }
+// HTML5 drag-and-drop, the way the browser itself does it: dragstart on the thing, dragenter/dragover on the place,
+// drop only if the place accepts it (the page cancels dragover), then dragend — all sharing one DataTransfer
+const HTML5_DRAG_JS = ({ sx, sy, tx, ty }) => `(() => {
+  const deep = (x, y) => { let e = document.elementFromPoint(x, y); while (e && e.shadowRoot) { const i = e.shadowRoot.elementFromPoint(x, y); if (!i || i === e) break; e = i; } return e; };
+  const s0 = deep(${sx}, ${sy}); const src = s0 && s0.closest ? s0.closest('[draggable="true"]') : null;
+  if (!src) return null;
+  const tgt = deep(${tx}, ${ty}); if (!tgt) return { error: 'There is nothing to drop onto at that spot (it may be off screen).' };
+  const dt = new DataTransfer();
+  const fire = (type, el, x, y) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, screenX: x, screenY: y, dataTransfer: dt }));
+  fire('dragstart', src, ${sx}, ${sy}); fire('drag', src, ${sx}, ${sy});
+  fire('dragleave', src, ${sx}, ${sy});
+  fire('dragenter', tgt, ${tx}, ${ty});
+  const accepted = !fire('dragover', tgt, ${tx}, ${ty});
+  if (accepted) fire('drop', tgt, ${tx}, ${ty}); else fire('dragleave', tgt, ${tx}, ${ty});
+  fire('dragend', src, ${tx}, ${ty});
+  const name = e => (e.id ? '#' + e.id : e.tagName.toLowerCase()) + (e.textContent ? ' "' + e.textContent.trim().slice(0, 40) + '"' : '');
+  return { html5: true, dropped: accepted, onto: name(tgt) };
+})()`;
 // Clicks inside embedded frames are performed from inside the frame (as a real user gesture),
 // because the engine does not route simulated mouse events into isolated frames.
 const FRAME_CLICK_JS = (count, right) => `(() => {
@@ -403,6 +421,17 @@ const TOOLS = {
       else if (a.to_x != null && a.to_y != null) q = { x: +a.to_x, y: +a.to_y };
       else q = { x: p.x + (+a.dx || 0), y: p.y + (+a.dy || 0) };
       const x0 = Math.round(p.x), y0 = Math.round(p.y), x1 = Math.round(q.x), y1 = Math.round(q.y), n = Math.max(3, Math.min(60, +a.steps || 12));
+      // The browser's own drag-and-drop (draggable="true": boards, sortable lists, "drop it here" boxes) is not started
+      // by simulated mouse moves, so for those the page gets the real drag-and-drop events in order instead
+      const sf = p.frame || wc.mainFrame, tf = q.frame || wc.mainFrame;
+      if (sf === tf) {
+        const z = wc.getZoomFactor(), off = sf.parent ? await frameOffset(sf) : { x: 0, y: 0 };
+        if (off) {
+          const r5 = await fjs(sf, HTML5_DRAG_JS({ sx: p.x / z - off.x, sy: p.y / z - off.y, tx: q.x / z - off.x, ty: q.y / z - off.y })).catch(() => null);
+          if (r5 && r5.error) throw new Error(r5.error);
+          if (r5 && r5.html5) { await waitLoad(wc, 5000); return text({ dragged: { from: [x0, y0], to: [x1, y1] }, how: 'drag-and-drop events (the page uses the browser\'s own drag-and-drop)', dropped: r5.dropped, onto: r5.onto, url: displayUrl(wc.getURL()) }); }
+        }
+      }
       wc.sendInputEvent({ type: 'mouseMove', x: x0, y: y0 }); await sleep(40);
       wc.sendInputEvent({ type: 'mouseDown', x: x0, y: y0, button: 'left', clickCount: 1 }); await sleep(80);
       for (let i = 1; i <= n; i++) { wc.sendInputEvent({ type: 'mouseMove', x: Math.round(x0 + (x1 - x0) * i / n), y: Math.round(y0 + (y1 - y0) * i / n), button: 'left', modifiers: ['leftButtonDown'] }); await sleep(25); }

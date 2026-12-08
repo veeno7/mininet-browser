@@ -321,13 +321,40 @@ function registerPopup(pw) {
 // started again in the same tab / pop-up — now already signed in to Google, it just goes through (account chooser).
 const googleAuthStart = new Map();   // webContents id -> Google authorize URL that started the current sign-in
 const GOOGLE_AUTHORIZE = /^https:\/\/accounts\.google\.com\/(o\/oauth2\/|signin\/oauth(?!\/.*consent)|AccountChooser|gsi\/select)/i;
+// The Google account the owner just clicked on Google's "Choose an account" page: the row under the mouse or with the
+// keyboard focus. Read from the page that is still showing (the frame's own call, which runs at once — the tab's call
+// waits for the next page to finish loading, by which time the row is gone). Reads only, never changes the page.
+function pickedGoogleAccount(wc) {
+  const code = `(function(){ var a = document.activeElement; a = a && a.closest ? a.closest('[data-identifier]') : null;
+    if (!a) a = document.querySelector('[data-identifier]:hover') || (document.querySelector('[data-identifier] :hover') || {closest: function(){ return null; }}).closest('[data-identifier]');
+    return a ? a.getAttribute('data-identifier') : ''; })()`;
+  let run; try { run = wc.mainFrame.executeJavaScript(code, false); } catch { run = Promise.resolve(''); }
+  return Promise.race([Promise.resolve(run).catch(() => ''), new Promise(r => setTimeout(() => r(''), 800))])
+    .then(h => /^[^\s@<>"']+@[^\s@<>"']+\.[a-z]{2,}$/i.test(String(h || '')) ? String(h) : '');
+}
+const GOOGLE_CHOOSER = /^https:\/\/accounts\.google\.com\/([^?#]*\/)?(accountchooser|AccountChooser)/i;
+const googlePicked = new Map();   // webContents id -> { at, h: the account the owner chose on Google's account page }
+// the page helper (page-preload.js) reports the account row the owner clicked on Google's "Choose an account" page
+ipcMain.on('mn-google-picked', (e, id) => {
+  try {
+    const wc = e.sender; if (!wc || wc.isDestroyed() || e.senderFrame !== wc.mainFrame) return;
+    if (!GOOGLE_CHOOSER.test(wc.getURL()) && !/^https:\/\/accounts\.google\.com\//i.test(wc.getURL())) return;
+    if (typeof id !== 'string' || !/^[^\s@<>"']+@[^\s@<>"']+\.[a-z]{2,}$/i.test(id) || id.length > 200) return;
+    googlePicked.set(wc.id, { at: Date.now(), h: id });
+  } catch {}
+});
 function guardGoogleSignIn(wc) {
   // Typing a Google email or password happens in the clean sign-in window (Google refuses it inside a tab or pop-up)
   wc.on('did-start-navigation', (ev, posUrl, inPlace, posMain) => {
     const url = ev.url || posUrl, isMain = ev.isMainFrame != null ? ev.isMainFrame : posMain;
     if (!isMain || ev.isSameDocument || inPlace) return;
+    // leaving Google's "Choose an account" page: note which account row was clicked NOW, while that page is still
+    // the one showing (Google often goes through another page before it needs the sign-in window)
+    if (GOOGLE_CHOOSER.test(wc.getURL())) pickedGoogleAccount(wc).then(h => { if (h) googlePicked.set(wc.id, { at: Date.now(), h }); });
     if (GOOGLE_AUTHORIZE.test(url)) { googleAuthStart.set(wc.id, url); return; }
     if (!needsCleanGoogleSignIn(url)) return;
+    const remembered = googlePicked.get(wc.id);
+    const picked = remembered && Date.now() - remembered.at < 180000 ? Promise.resolve(remembered.h) : pickedGoogleAccount(wc);
     // never change the page inside this event (Electron crashes): do it right after
     setImmediate(async () => {
       if (wc.isDestroyed()) return;
@@ -336,21 +363,19 @@ function guardGoogleSignIn(wc) {
       let hint = '';
       try { const q = new URL(url).searchParams; hint = q.get('Email') || q.get('login_hint') || q.get('identifier') || ''; } catch {}
       if (!hint) { try { hint = new URL(googleAuthStart.get(wc.id) || 'x:').searchParams.get('login_hint') || ''; } catch {} }
-      if (!hint) {
-        hint = await Promise.race([
-          wc.executeJavaScript(`(function(){ var a = document.activeElement; a = a && a.closest ? a.closest('[data-identifier]') : null; return a ? a.getAttribute('data-identifier') : ''; })()`, false).catch(() => ''),
-          new Promise(r => setTimeout(() => r(''), 400)),
-        ]);
-      }
+      if (!hint) hint = await picked;
       if (!/^[^\s@<>"']+@[^\s@<>"']+\.[a-z]{2,}$/i.test(String(hint || ''))) hint = '';
       if (wc.isDestroyed()) return;
       try { wc.stop(); } catch {}
       // a plain note in the tab (going back could land on another sign-in page and loop)
-      wc.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent('<title>Google sign-in</title><body style="font:16px system-ui;padding:40px;color:#333"><h2>Sign in in the Google window</h2><p>A separate Google sign-in window has opened. Type your email and password there. When you are signed in, this page carries on with the sign-in by itself.</p></body>')).catch(() => {});
+      const note = hint
+        ? `<h2>Carry on in the Google window</h2><p>Google wants to confirm it is you, so MiniNet opened its Google window for <b>${hint.replace(/[<>&"]/g, '')}</b>. Finish there (Google may ask you to Allow, or for your password). This page carries on with the sign-in by itself.</p>`
+        : '<h2>Carry on in the Google window</h2><p>MiniNet opened its Google window for this sign-in. Choose your account there (Google may ask for your password). This page carries on with the sign-in by itself.</p>';
+      wc.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent('<title>Google sign-in</title><body style="font:16px system-ui;padding:40px;color:#333">' + note + '</body>')).catch(() => {});
       openGoogleSignIn(url, wc, hint).catch(e => startLog('ERROR Google sign-in window ' + e.message));
     });
   });
-  wc.once('destroyed', () => googleAuthStart.delete(wc.id));
+  wc.once('destroyed', () => { googleAuthStart.delete(wc.id); googlePicked.delete(wc.id); });
 }
 // where to send the tab / pop-up once the owner is signed in to Google in the clean window
 function afterGoogleSignIn(fromUrl, fromWc) {
@@ -507,7 +532,16 @@ async function openGoogleSignInNow(fromUrl, fromWc, hint) {
   if (hint) startLog('Google sign-in: the account chosen in the page is filled in for the owner');
   if (siteAuth) {
     let first = siteAuth;
-    try { const x = new URL(siteAuth); if (hint && !x.searchParams.get('login_hint')) x.searchParams.set('login_hint', hint); first = x.toString(); } catch {}
+    try {
+      const x = new URL(siteAuth);
+      if (hint) {
+        if (!x.searchParams.get('login_hint')) x.searchParams.set('login_hint', hint);
+        // the owner already chose this account in the page: don't make Google show "Choose an account" a second time
+        const pr = (x.searchParams.get('prompt') || '').split(/[\s+]+/).filter(v => v && v !== 'select_account');
+        if (pr.length) x.searchParams.set('prompt', pr.join(' ')); else x.searchParams.delete('prompt');
+      }
+      first = x.toString();
+    } catch {}
     let site = '?'; try { site = new URL(new URL(siteAuth).searchParams.get('redirect_uri')).hostname; } catch {}
     startLog('Google sign-in: the website sign-in for ' + site + ' runs in the window');
     w.loadURL(first);

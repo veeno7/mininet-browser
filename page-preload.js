@@ -23,6 +23,22 @@ if (!untouched) try {
   else { contextBridge.exposeInMainWorld('__mnDialog', ask); require('electron').webFrame.executeJavaScript('(' + patch.toString() + ')(window.__mnDialog)'); }
 } catch {}
 
+// Google's "Choose an account" page: note WHICH account row the owner clicks (its email address, nothing typed), so
+// MiniNet's Google window can go straight to that account instead of asking "Choose an account" again. The listener
+// lives here, isolated from the page: Google's page itself is not changed in any way.
+if (untouched && window === window.top) try {
+  const picked = e => {
+    try {
+      const row = e.target && e.target.closest ? e.target.closest('[data-identifier]') : null;
+      const id = row ? row.getAttribute('data-identifier') : '';
+      if (id && /^[^\s@<>"']+@[^\s@<>"']+\.[a-z]{2,}$/i.test(id)) ipcRenderer.send('mn-google-picked', id);
+    } catch {}
+  };
+  window.addEventListener('pointerdown', picked, true);
+  window.addEventListener('click', picked, true);
+  window.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') picked(e); }, true);
+} catch {}
+
 // Identity vault: when the owner signs in or signs up by typing a password themselves, offer to save it (the owner
 // decides in MiniNet's own window). Runs here, isolated from the page; passwords MiniNet typed itself are skipped.
 if (!untouched) try {

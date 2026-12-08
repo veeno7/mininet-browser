@@ -44,6 +44,13 @@ const PAGES = {
   '/consent.html': `<!doctype html><title>news</title><p>Top story</p><iframe id=cmp src="http://localhost:8899/cmp.html" style="position:fixed;bottom:0;left:0;width:100%;height:220px;border:0"></iframe>`,
   '/cmp.html': `<!doctype html><body style="margin:0;background:#052962;color:#fff;font:14px sans-serif"><p>It's your choice. We use cookies and similar technologies. Are you happy to accept cookies?</p><button onclick="parent.postMessage('accepted','*');document.body.innerHTML='ok'">Yes, I accept</button> <button onclick="parent.postMessage('rejected','*');document.body.innerHTML='ok'">No, thank you</button> <button>Manage cookies</button></body>`,
   '/chirp.html': `<!doctype html><title>chirp</title><nav><a href="#" onclick="window.hit='link';return false">chirp</a> <a href="#">talk</a></nav><textarea id=t></textarea><button onclick="window.hit='button'" style="background-image:linear-gradient(90deg,rgb(255,120,90),rgb(255,200,80));color:#000;border:0;padding:8px 16px">Chirp</button>`,
+  '/dnd.html': `<!doctype html><title>dnd</title><style>.col{display:inline-block;width:120px;height:120px;border:2px solid #333;margin:10px;text-align:center;font:16px sans-serif}</style>
+    <div id=a class=col draggable=true><header>A</header></div><div id=b class=col draggable=true><header>B</header></div><div id=nodrop class=col>No drops</div>
+    <div id=box style="position:absolute;left:20px;top:220px;width:50px;height:50px;background:#c33"></div>
+    <script>let src=null;for(const c of document.querySelectorAll('[draggable]')){c.addEventListener('dragstart',e=>{src=c;e.dataTransfer.setData('text/plain',c.id);});
+      c.addEventListener('dragover',e=>e.preventDefault());c.addEventListener('drop',e=>{e.preventDefault();if(src&&src!==c&&e.dataTransfer.getData('text/plain')===src.id){const t=src.innerHTML;src.innerHTML=c.innerHTML;c.innerHTML=t;}});}
+      const bx=document.getElementById('box');let d=null;bx.addEventListener('mousedown',e=>{d={x:e.clientX-bx.offsetLeft,y:e.clientY-bx.offsetTop};});
+      addEventListener('mousemove',e=>{if(d){bx.style.left=(e.clientX-d.x)+'px';bx.style.top=(e.clientY-d.y)+'px';}});addEventListener('mouseup',()=>d=null);</script>`,
   '/canvas.html': `<!doctype html><title>canvas</title><canvas id=c width=600 height=200></canvas><script>const g=document.getElementById('c').getContext('2d');g.font='30px sans-serif';g.fillText('Export video',40,80);</script>`
 };
 const srv = http.createServer((req, res) => { const b = PAGES[req.url.split('?')[0]]; res.writeHead(b ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(b || 'nf'); }).listen(8899, '127.0.0.1');
@@ -86,6 +93,16 @@ app.whenReady().then(async () => {
     r = await call('scroll', { direction: 'down', within: '#wheel', wheel: true, amount: 240 });
     const wv = await pageJs(`return document.getElementById('wheel').textContent`);
     ok('real mouse wheel inside a custom-scrolling box (down = positive)', /wheel:\d+/.test(wv) && +wv.split(':')[1] > 0, wv);
+
+    console.log('— drag');
+    await call('navigate', { url: U('/dnd.html') });
+    r = await call('drag', { selector: '#a', to_selector: '#b' });
+    ok('drag-and-drop of the page\'s own kind (draggable="true") swaps the two boxes', /"B"/.test(await pageJs(`return JSON.stringify(document.querySelector('#a header').textContent)`)) && r.data && r.data.dropped === true, r.t);
+    r = await call('drag', { selector: '#b', to_selector: '#nodrop' });
+    ok('...and says so when the place does not take the drop', r.data && r.data.dropped === false, r.t);
+    const b0 = await pageJs(`return document.getElementById('box').offsetLeft`);
+    r = await call('drag', { selector: '#box', dx: 120, dy: 0 });
+    ok('a mouse-made drag (a box that follows the mouse) still moves with the real mouse', +(await pageJs(`return document.getElementById('box').offsetLeft`)) - +b0 >= 100 && !/drag-and-drop events/.test(r.t), r.t);
 
     console.log('— wait_for');
     await call('navigate', { url: U('/wait.html') });
