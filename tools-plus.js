@@ -127,7 +127,9 @@ function pageFind(o) {
     let h = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4; h = (h * 60 + 360) % 360;
     let best = null, bd = 999; for (const [n, hv] of Object.entries(COLORS)) { if (hv < 0) continue; const dd = Math.min(Math.abs(h - hv), 360 - Math.abs(h - hv)); if (dd < bd) { bd = dd; best = n; } }
     return best === 'violet' ? 'purple' : best; };
-  const bgOf = e => { for (let n = e; n && n.nodeType === 1; n = n.parentElement) { const c = colorOf(getComputedStyle(n).backgroundColor); if (c) return c; } return 'white'; };
+  // a gradient background (background-image: linear-gradient(...)) counts too: its first strong colour stop
+  const gradOf = st => { const g = st.backgroundImage; if (!g || !/gradient/.test(g)) return null; for (const m of g.match(/rgba?\([^)]*\)/g) || []) { const c = colorOf(m); if (c && c !== 'white' && c !== 'black' && c !== 'gray') return c; } return null; };
+  const bgOf = e => { for (let n = e; n && n.nodeType === 1; n = n.parentElement) { const st = getComputedStyle(n); const c = gradOf(st) || colorOf(st.backgroundColor); if (c) return c; } return 'white'; };
   const CLICKY = 'a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=switch],[role=textbox],[role=combobox],[role=searchbox],[contenteditable=""],[contenteditable=true],[onclick],[tabindex]:not([tabindex="-1"])';
   // gather candidates cheaply: with words to match, only elements whose text or label contains one of them
   // (big pages have tens of thousands of elements); without words, the clickable things, images and headings

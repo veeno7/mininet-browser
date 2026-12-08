@@ -6,7 +6,9 @@ const path = require('path'); process.chdir(__dirname);
 const fs = require('fs'), http = require('http');
 const { app } = require('electron'); app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('no-proxy-server');
-const PROF = '/tmp/claude-0/mn-wake-profile'; fs.rmSync(PROF, { recursive: true, force: true }); fs.mkdirSync(PROF, { recursive: true });
+// MININET_DATA (the Windows test runner) decides MiniNet's data folder, so the stand-in mission must be written there
+const PROF = process.env.MININET_DATA || path.join(require('os').tmpdir(), 'mn-wake-profile'); fs.rmSync(PROF, { recursive: true, force: true }); fs.mkdirSync(PROF, { recursive: true });
+if (process.env.MININET_DATA) fs.writeFileSync(path.join(PROF, 'Local State'), '{}');
 app.setPath('userData', PROF);
 // a mission that was running when MiniNet last closed (update, crash, reboot): it must carry on, and keep-going must still wake its AI
 fs.mkdirSync(path.join(PROF, 'missions'), { recursive: true });
@@ -49,7 +51,7 @@ const byId = id => W().find(w => w.id === id);
 
 app.whenReady().then(async () => {
   try {
-    await sleep(4000); agent.setConfig({ mode: 'auto' });
+    await sleep(4000); agent.setConfig({ mode: 'auto', ...(process.env.MN_TEST_PORT ? { port: +process.env.MN_TEST_PORT } : {}) });
     await until(async () => agent.getConfig().running, 20000); console.log('agent ready');
     const tools = (await (await fetch(`http://127.0.0.1:${agent.getConfig().port}/api/tools`, { headers: { authorization: 'Bearer ' + agent.getConfig().token } })).json()).map(t => t.name);
     ok('wake tools are offered to AIs', ['wake_me', 'wake_list', 'wake_cancel'].every(n => tools.includes(n)), tools.join(','));

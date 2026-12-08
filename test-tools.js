@@ -3,7 +3,7 @@
 const path = require('path'); process.chdir(__dirname);
 const fs = require('fs'); const http = require('http');
 const { app } = require('electron'); app.disableHardwareAcceleration();
-const PROF = '/tmp/claude-0/mn-tools-profile'; fs.rmSync(PROF, { recursive: true, force: true }); fs.mkdirSync(PROF, { recursive: true });
+const PROF = path.join(require('os').tmpdir(), 'mn-tools-profile'); fs.rmSync(PROF, { recursive: true, force: true }); fs.mkdirSync(PROF, { recursive: true });
 app.setPath('userData', PROF);
 require('./main.js'); const agent = require('./agent');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -43,6 +43,7 @@ const PAGES = {
   '/busy.html': `<!doctype html><title>busy</title><p>ad</p><script>setTimeout(()=>{const e=Date.now()+600000;while(Date.now()<e){}},300);</script>`,
   '/consent.html': `<!doctype html><title>news</title><p>Top story</p><iframe id=cmp src="http://localhost:8899/cmp.html" style="position:fixed;bottom:0;left:0;width:100%;height:220px;border:0"></iframe>`,
   '/cmp.html': `<!doctype html><body style="margin:0;background:#052962;color:#fff;font:14px sans-serif"><p>It's your choice. We use cookies and similar technologies. Are you happy to accept cookies?</p><button onclick="parent.postMessage('accepted','*');document.body.innerHTML='ok'">Yes, I accept</button> <button onclick="parent.postMessage('rejected','*');document.body.innerHTML='ok'">No, thank you</button> <button>Manage cookies</button></body>`,
+  '/chirp.html': `<!doctype html><title>chirp</title><nav><a href="#" onclick="window.hit='link';return false">chirp</a> <a href="#">talk</a></nav><textarea id=t></textarea><button onclick="window.hit='button'" style="background-image:linear-gradient(90deg,rgb(255,120,90),rgb(255,200,80));color:#000;border:0;padding:8px 16px">Chirp</button>`,
   '/canvas.html': `<!doctype html><title>canvas</title><canvas id=c width=600 height=200></canvas><script>const g=document.getElementById('c').getContext('2d');g.font='30px sans-serif';g.fillText('Export video',40,80);</script>`
 };
 const srv = http.createServer((req, res) => { const b = PAGES[req.url.split('?')[0]]; res.writeHead(b ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(b || 'nf'); }).listen(8899, '127.0.0.1');
@@ -61,7 +62,7 @@ const pageJs = async code => { const t = (await call('run_js', { code })).t; try
 
 app.whenReady().then(async () => {
   await sleep(6000);
-  agent.setConfig({ mode: 'auto' });
+  agent.setConfig({ mode: 'auto', ...(process.env.MN_TEST_PORT ? { port: +process.env.MN_TEST_PORT } : {}) });
   const c = agent.getConfig();
   await fetch(`http://127.0.0.1:${c.port}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + c.token }, body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-06-18', clientInfo: { name: 'tools-test' } } }) }).then(r => { sid = r.headers.get('mcp-session-id'); });
   try {
@@ -195,6 +196,12 @@ app.whenReady().then(async () => {
     if (m) { const inside = await pageJs(`return (() => { const b = document.getElementById('c').getBoundingClientRect(); return ${m.click_at[0]} > b.left + 40 && ${m.click_at[0]} < b.left + 140 && ${m.click_at[1]} > b.top + 50 && ${m.click_at[1]} < b.top + 90; })()`); ok('click point lands on the word "Export" in the canvas', inside === 'true', JSON.stringify(m.click_at)); }
     r = await call('read_screen', { selector: '#c' });
     ok('read_screen of one element', /Export video/.test(r.t) && seenW >= 1000, r.t + ' w=' + seenW);
+    console.log('— picking the right thing by its name');
+    await call('navigate', { url: U('/chirp.html') });
+    r = await call('click', { text: 'Chirp' });
+    ok('click "Chirp" presses the Chirp button, not the "chirp" menu link', (await pageJs('return window.hit')) === 'button', r.t);
+    r = await call('find', { describe: 'orange Chirp button' });
+    ok('a gradient button is described by its colour (orange), not the page behind it', r.data && r.data.matches[0] && r.data.matches[0].kind === 'button' && /orange|red|yellow/.test(r.data.matches[0].color), r.t);
   } catch (e) { console.log('ERROR', e.stack); fail++; }
   console.log(`\n${pass} passed, ${fail} failed`);
   srv.close(); app.exit(fail ? 1 : 0);

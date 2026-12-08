@@ -143,7 +143,10 @@ const LOCATE_JS = (ref, sel, label) => `(() => {
     const cands = window.__mnAll('a,button,input,textarea,select,summary,label,[role],[onclick],[tabindex],li,span,div,h1,h2,h3,h4,p,td')
       .filter(el => { const b = el.getBoundingClientRect(); return b.width > 1 && b.height > 1 && getComputedStyle(el).visibility !== 'hidden'; });
     const txt = el => (el.getAttribute('aria-label') || el.innerText || el.value || el.placeholder || el.title || '').trim().replace(/\\s+/g, ' ').toLowerCase();
-    const score = el => { const t = txt(el); if (!t) return 0; if (t === want) return 3; if (t.startsWith(want)) return 2; if (t.includes(want)) return 1; return 0; };
+    const raw = label.trim();
+    // same words: the one written exactly as asked (Chirp, not chirp) and a real button beat a menu link of that name
+    const bonus = el => { const c = el.closest('button,a,input,[role]') || el, t = (c.getAttribute('aria-label') || c.innerText || c.value || '').trim(); return (t === raw ? 0.4 : 0) + (c.matches('button,input[type=submit],input[type=button],[role=button]') ? 0.3 : 0); };
+    const score = el => { const t = txt(el); if (!t) return 0; let s = t === want ? 3 : t.startsWith(want) ? 2 : t.includes(want) ? 1 : 0; return s ? s + bonus(el) : 0; };
     let best = null; bs = 0;
     for (const el of cands) { const sc = score(el); if (sc > bs || (sc === bs && sc > 0 && best && best.contains(el))) { best = el; bs = sc; } }
     e = best && (best.closest('button,a,[role=button],[role=link],[role=menuitem],[role=tab],[role=checkbox],label,summary,[onclick]') || best);
@@ -188,7 +191,7 @@ async function pointFor(wc, { ref, selector, x, y, text: label }) {
     const cand = { score: r.score || 0, x: (r.x + off.x) * z, y: (r.y + off.y) * z, tag: r.tag, name: r.name, covered: r.covered, frame, inFrame: !!frame.parent };
     if (!label) return cand;                       // ref/selector: first match wins
     if (!best || cand.score > best.score) best = cand;
-    if (best.score === 3 && !best.inFrame) break;  // exact match on the main page
+    if (best.score >= 3.7 && !best.inFrame) break;  // exact match, exact case, a button, on the main page
   }
   if (best) { if (best.inFrame) await fjs(best.frame, LOCATE_JS(ref, selector, label)).catch(() => {}); return best; }
   throw new Error(ref != null ? `No element [${ref}] — take a new snapshot, the page may have changed.` : selector ? `Nothing matches selector ${selector}` : `No visible element with text "${label}". If it is a field that only appears after clicking something (a search icon, a menu), click that first; otherwise take a snapshot and use a [ref].`);
@@ -687,8 +690,8 @@ Object.assign(TOOLS, {
     }
   },
   mission_verify: {
-    description: 'Prove one success criterion. The browser itself checks the current page: text_on_page (value = text that must appear), element_exists (value = CSS selector), element_text (selector + value), or url_contains (value). The result and evidence are stored in the mission record.',
-    schema: { criterion: { type: 'integer', description: 'Criterion number from mission_start' }, check: { type: 'string', enum: ['text_on_page', 'element_exists', 'element_text', 'url_contains'] }, value: { type: 'string' }, selector: { type: 'string' }, ...TAB },
+    description: 'Prove one success criterion. The browser itself checks the current page: text_on_page (value = text that must appear), element_exists (value = CSS selector), element_text (selector + value), url_contains (value), or file_downloaded (value = part of the file name; a file that arrived in Downloads during this mission). The result and evidence are stored in the mission record.',
+    schema: { criterion: { type: 'integer', description: 'Criterion number from mission_start' }, check: { type: 'string', enum: ['text_on_page', 'element_exists', 'element_text', 'url_contains', 'file_downloaded'] }, value: { type: 'string' }, selector: { type: 'string' }, ...TAB },
     required: ['criterion', 'check', 'value'],
     run: async (a, client) => {
       const m = missions.get(activeMission.get(client));
@@ -697,7 +700,12 @@ Object.assign(TOOLS, {
       const { wc } = await tabWC(a.tab);
       let snippet = null;
       if (a.check === 'url_contains') snippet = wc.getURL().includes(a.value) ? displayUrl(wc.getURL()) : null;
-      else {
+      else if (a.check === 'file_downloaded') {
+        // a file whose name contains value, finished in Downloads since the mission started
+        const dir = eApp.getPath('downloads'), want = String(a.value).toLowerCase();
+        const hit = fs.readdirSync(dir).map(n => { try { const st = fs.statSync(path.join(dir, n)); return st.isFile() && !/\.(crdownload|part|tmp)$/i.test(n) && st.mtimeMs >= m.startedAt - 2000 && n.toLowerCase().includes(want) ? { n, kb: Math.round(st.size / 1024) } : null; } catch { return null; } }).filter(Boolean)[0];
+        snippet = hit ? `Downloads/${hit.n} (${hit.kb} KB)` : null;
+      } else {
         if (!CHECKS[a.check]) throw new Error('Unknown check ' + a.check);
         for (const f of framesOf(wc)) { snippet = await fjs(f, CHECKS[a.check](a.value, a.selector)).catch(() => null); if (snippet) break; }
       }

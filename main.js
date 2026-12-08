@@ -15,14 +15,17 @@ function useOwnDataDir() {
   if (process.platform !== 'win32') return { dir: null, notes: [] };
   const dir = process.env.MININET_DATA || path.join(os.homedir(), 'MiniNet Browser Data');
   const notes = [];
+  // a separate data folder (MININET_DATA: tests, a second profile) is a world of its own: it never takes the owner's
+  // old data in, and never writes its settings over the owner's copies (see syncOld)
+  const own = !process.env.MININET_DATA;
   try {
-    if (!fs.existsSync(path.join(dir, 'Local State'))) {
+    if (own && !fs.existsSync(path.join(dir, 'Local State'))) {
       const src = pickOldDataDir(notes);
       if (src) { copyDataDir(src, dir); notes.push('copied MiniNet data from ' + src); }
     }
     fs.mkdirSync(dir, { recursive: true });
     app.setPath('userData', dir);
-    return { dir, notes };
+    return { dir, notes, own };
   } catch (e) { notes.push('could not use ' + dir + ' (' + e.message + ') — using the old AppData folder'); return { dir: null, notes }; }
 }
 // every old MiniNet data folder: the normal AppData one plus private copies made for packaged apps
@@ -671,7 +674,7 @@ function writeBridge() {
     .replace('__CONFIG_PATH__', JSON.stringify(path.join(app.getPath('userData'), 'agent.json')));
   fs.writeFileSync(bridgePath(), src);
   // AI apps set up earlier still start the bridge from the old folder: point those copies at the new settings too
-  if (DATA.dir) for (const d of oldDataDirs()) { const f = path.join(d, 'mcp-bridge.js'); try { if (fs.existsSync(f)) fs.writeFileSync(f, src); } catch {} }
+  if (DATA.dir && DATA.own) for (const d of oldDataDirs()) { const f = path.join(d, 'mcp-bridge.js'); try { if (fs.existsSync(f)) fs.writeFileSync(f, src); } catch {} }
 }
 function mcpStdioEntry() {
   return { command: process.execPath, args: [bridgePath()], env: { ELECTRON_RUN_AS_NODE: '1' } };
@@ -1354,7 +1357,7 @@ app.whenReady().then(async () => {
   });
   startLog('AI control ready on port ' + agent.getConfig().port);
   // AI apps set up before the data folder moved (e.g. Codex) still read the old settings file: keep those copies current
-  const syncOld = () => { if (!DATA.dir) return; const cur = path.join(app.getPath('userData'), 'agent.json'); for (const d of oldDataDirs()) { const f = path.join(d, 'agent.json'); try { if (fs.existsSync(f) && fs.readFileSync(f, 'utf8') !== fs.readFileSync(cur, 'utf8')) { fs.copyFileSync(cur, f); startLog('updated old settings copy ' + f); } } catch {} } };
+  const syncOld = () => { if (!DATA.dir || !DATA.own) return; const cur = path.join(app.getPath('userData'), 'agent.json'); for (const d of oldDataDirs()) { const f = path.join(d, 'agent.json'); try { if (fs.existsSync(f) && fs.readFileSync(f, 'utf8') !== fs.readFileSync(cur, 'utf8')) { fs.copyFileSync(cur, f); startLog('updated old settings copy ' + f); } } catch {} } };
   syncOld(); agent.onConfigSaved(syncOld, 'old-copies');
   // One-time notice (v1.19): public AI links no longer carry the master key, so anyone who set one up must copy the new link
   try {

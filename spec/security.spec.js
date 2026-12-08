@@ -35,6 +35,7 @@ const BASE = 'http://127.0.0.1:8898';
 
 app.whenReady().then(async () => {
   await sleep(7000);
+  if (process.env.MN_TEST_PORT) { require('../agent').setConfig({ port: +process.env.MN_TEST_PORT }); await sleep(1500); }   // beside a running MiniNet (Windows)
   const shellWin = BrowserWindow.getAllWindows().find(w => /shell\.html/.test(w.webContents.getURL()));
   const shellJs = c => shellWin.webContents.executeJavaScript(c);
   // press a button on one of the owner's cards (approval, permission, pop-up) like the owner would
