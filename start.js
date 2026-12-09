@@ -34,13 +34,21 @@ const DEFAULT_DIAL = [
 let dial;
 try { dial = JSON.parse(localStorage.getItem('mb.dial')) || DEFAULT_DIAL; } catch { dial = DEFAULT_DIAL; }
 function saveDial() { try { localStorage.setItem('mb.dial', JSON.stringify(dial)); } catch {} }
+// a site's own letter on a colour of its own — shown when its icon can't be loaded (offline, blocked, slow internet)
+function letterIcon(u) {
+  let h = ''; try { h = new URL(/^[a-z]+:\/\//i.test(u) ? u : 'https://' + u).hostname.replace(/^www\./, ''); } catch { h = String(u || '?'); }
+  const ch = (h.split('.').slice(-2, -1)[0] || h || '?')[0].toUpperCase();
+  let n = 0; for (const c of h) n = (n * 31 + c.charCodeAt(0)) >>> 0;
+  const hue = n % 360;
+  return 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="hsl(${hue},62%,46%)"/><text x="16" y="21.5" text-anchor="middle" font-family="Segoe UI,system-ui,sans-serif" font-size="17" font-weight="700" fill="#fff">${ch}</text></svg>`);
+}
 function host(u) { try { return new URL(u).hostname; } catch { return ''; } }
 function paint() {
   $('#dial').innerHTML = dial.map(([n, u], i) => `<a class="d" href="${esc(u)}"><button class="rm" data-i="${i}" title="Remove">×</button>
     <img src="https://www.google.com/s2/favicons?sz=64&domain=${esc(host(u))}" alt=""><div>${esc(n)}</div></a>`).join('') +
     `<div class="d add" id="add"><span>+</span><div>Add shortcut</div></div>`;
   document.querySelectorAll('.rm').forEach(b => b.onclick = e => { e.preventDefault(); e.stopPropagation(); dial.splice(+b.dataset.i, 1); saveDial(); paint(); });
-  document.querySelectorAll('.d img').forEach(i => i.onerror = () => { i.src = 'icon.png'; });
+  document.querySelectorAll('.d img').forEach(i => i.onerror = () => { i.onerror = null; i.src = letterIcon(i.closest('a').getAttribute('href')); });
   $('#add').onclick = () => { $('#dName').value = ''; $('#dUrl').value = ''; $('#dlg').showModal(); };
 }
 $('#dlg').addEventListener('close', () => {

@@ -735,6 +735,15 @@ ipcMain.handle('connect-claude-desktop', async () => {
   return { file };
 });
 
+// "Connect your AI": find AI apps on this computer and add / remove MiniNet in each one's settings (ai-apps.js)
+ipcMain.handle('ai-apps', async (e, op, id) => {
+  if (e.sender !== (win && win.webContents)) throw new Error('Not allowed');
+  const aiApps = require('./ai-apps');
+  if (op === 'status') return aiApps.status(mcpStdioEntry());
+  if (op === 'connect' || op === 'remove') { try { writeBridge(); } catch {} try { return await aiApps.connect(id, mcpStdioEntry(), { remove: op === 'remove' }); } catch (err) { return { ok: false, error: err.message }; } }
+  throw new Error('Unknown');
+});
+
 /* ---------------- Public connector link (ngrok permanent link, or Cloudflare quick link) ---------------- */
 const { spawn, execFile } = require('child_process');
 const tunnel = { proc: null, url: null, status: 'off', error: null, progress: 0 };
@@ -1164,6 +1173,47 @@ async function accountsStatus() {
   return { sites: out, google };
 }
 ipcMain.handle('accounts', () => accountsStatus());
+/* ---------------- talk to your AI: what the owner says goes into that AI's own conversation ----------------
+   Uses the same route as MiniNet's wake-ups (desktop-wake.js): the AI desktop app (Claude Desktop / Codex) is shown
+   the conversation and the message is put in its box and sent — no keyboard or clipboard is used. */
+ipcMain.handle('voice-targets', async (e) => {
+  if (e.sender !== (win && win.webContents)) throw new Error('Not allowed');
+  const desk = require('./desktop-wake'); const out = [];
+  let homes = {}; try { homes = agent._wake._test.homes() || {}; } catch {}
+  const recent = new Map(); try { for (const m of agent.listMissions()) if (!recent.has(m.client)) recent.set(String(m.client).toLowerCase(), m.startedAt || 0); } catch {}
+  const known = Object.entries(homes).filter(([, h]) => h && h.app).sort(([a], [b]) => (recent.get(b) || 0) - (recent.get(a) || 0));
+  for (const [who, h] of known.slice(0, 4)) out.push({ id: 'home:' + who, label: who.replace(/\b\w/g, c => c.toUpperCase()), sub: (h.title || 'its conversation') + ' · ' + desk.LABEL[h.app], kind: 'home', who });
+  if (process.platform === 'win32') {
+    out.push({ id: 'claude-open', label: 'Claude', sub: 'the chat open in Claude Desktop', kind: 'claude-open' });
+    try { const fs2 = require('fs'), p2 = require('path'), os2 = require('os'); if (fs2.existsSync(p2.join(process.env.CODEX_HOME || p2.join(os2.homedir(), '.codex'), 'sessions'))) out.push({ id: 'codex-latest', label: 'Codex', sub: 'your latest Codex thread', kind: 'codex-latest' }); } catch {}
+  }
+  return out;
+});
+ipcMain.handle('voice-send', async (e, { target, text }) => {
+  if (e.sender !== (win && win.webContents)) throw new Error('Not allowed');
+  const msg = String(text || '').trim().slice(0, 4000); if (!msg) return { ok: false, error: 'Nothing to send' };
+  const desk = require('./desktop-wake');
+  let home = null;
+  try {
+    if (target && target.kind === 'home') { const homes = agent._wake._test.homes() || {}; home = homes[target.who]; }
+    else if (target && target.kind === 'claude-open') {
+      const st = await desk.look('claude');
+      if (!st || !st.running) return { ok: false, error: 'Claude Desktop is not open. Open it on the chat you want, then try again.' };
+      home = desk.claudeHome(st.url, st.title);
+      if (!home) return { ok: false, error: 'Open a chat in Claude Desktop first (it is showing ' + (st.url || 'no chat') + ').' };
+    } else if (target && target.kind === 'codex-latest') {
+      const files = desk._test.rollouts().map(f => { try { return { f, t: fs.statSync(f).mtimeMs }; } catch { return null; } }).filter(Boolean).sort((a, b) => b.t - a.t);
+      if (!files.length) return { ok: false, error: 'No Codex thread found on this computer.' };
+      home = { ...desk.codexHome(desk._test.threadIdOf(files[0].f)), file: files[0].f };
+    }
+    if (!home) return { ok: false, error: 'That AI\'s conversation is not known any more.' };
+    const marker = 'mnv' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);   // never in any chat: lets a repeat send through
+    const r = await desk.wake(home, '🎤 ' + msg, marker);
+    startLog('voice message sent to ' + desk.LABEL[home.app]);
+    return { ok: true, where: (home.title || r.title || 'its conversation') + ' in ' + desk.LABEL[home.app] };
+  } catch (err) { return { ok: false, error: String(err.message || err).replace(/^.*?: /, '') }; }
+});
+
 /* ---------------- free voice input: Whisper running on this computer (whisper.cpp), no API key ---------------- */
 const VOICE = { dir: () => path.join(app.getPath('userData'), 'whisper'), busy: null };
 const WHISPER_ZIP = 'https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip';

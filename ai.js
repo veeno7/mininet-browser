@@ -517,19 +517,27 @@ async function voiceEngine() {
   return orbit.voice;
 }
 // record until the button is pressed again, then turn speech into text and hand it to onText
-async function recordVoice(btn, onText) {
+async function recordVoice(btn, onText, opts = {}) {
   if (rec && rec.state === 'recording') { rec.stop(); return; }
   const which = await voiceEngine();
   if (which === 'local') {
     const st = await window.app.voice('status');
-    if (!st.installed) { toast(st.installing ? 'Voice is still downloading…' : 'Setting up free voice (one time, about 150 MB)…'); if (!st.installing) window.app.voice('install').then(r => toast(r && r.ok ? 'Free voice is ready — press the mic and speak' : 'Voice setup failed: ' + ((r && r.error) || ''))); return; }
-  } else if (!(await window.app.secretHas('key.' + which))) { toast('Voice is set to ' + which + ' but no key is saved — switch Voice to "Free" in Orbit settings'); return; }
+    if (!st.installed) { opts.onState && opts.onState('error', st.installing ? 'free voice is still downloading — try again in a minute' : 'setting up free voice (one time, about 150 MB) — try again when it says ready'); toast(st.installing ? 'Voice is still downloading…' : 'Setting up free voice (one time, about 150 MB)…'); if (!st.installing) window.app.voice('install').then(r => toast(r && r.ok ? 'Free voice is ready — press the mic and speak' : 'Voice setup failed: ' + ((r && r.error) || ''))); return; }
+  } else if (!(await window.app.secretHas('key.' + which))) { opts.onState && opts.onState('error', 'no key saved for ' + which + ' — switch Voice to "Free" in Orbit settings'); toast('Voice is set to ' + which + ' but no key is saved — switch Voice to "Free" in Orbit settings'); return; }
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     rec = new MediaRecorder(stream); chunks = [];
     rec.ondataavailable = e => chunks.push(e.data);
+    let meter = null;
+    if (opts.onLevel) try {   // a live sound meter, so the owner can see they are being heard
+      const ac = new AudioContext(), an = ac.createAnalyser(); an.fftSize = 512; ac.createMediaStreamSource(stream).connect(an);
+      const buf = new Uint8Array(an.fftSize);
+      const tick = () => { if (!rec || rec.state !== 'recording') { ac.close().catch(() => {}); return; } an.getByteTimeDomainData(buf); let sum = 0; for (const v of buf) sum += (v - 128) * (v - 128); opts.onLevel(Math.min(1, Math.sqrt(sum / buf.length) / 40)); meter = requestAnimationFrame(tick); };
+      meter = requestAnimationFrame(tick);
+    } catch {}
     rec.onstop = async () => {
-      stream.getTracks().forEach(t => t.stop()); btn && btn.classList.remove('rec');
+      if (meter) cancelAnimationFrame(meter);
+      stream.getTracks().forEach(t => t.stop()); btn && btn.classList.remove('rec'); opts.onState && opts.onState('working');
       const blob = new Blob(chunks, { type: 'audio/webm' });
       toast(orbit.voiceTranslate ? 'Got it — transcribing and translating to English…' : 'Got it — writing down what you said…');
       let r;
@@ -541,13 +549,13 @@ async function recordVoice(btn, onText) {
           r = await window.app.transcribe({ ...cfg, keyName: 'key.' + which, audio: new Uint8Array(await blob.arrayBuffer()), mime: 'audio/webm' });
         }
       } catch (e) { r = { ok: false, error: e.message }; }
-      if (!r || !r.ok) return toast('Voice: ' + ((r && r.error) || 'failed'));
-      const t = (r.text || '').trim();
-      if (!t || /^\(?(blank_audio|silence|music)\)?$/i.test(t)) return toast('I did not hear anything — try again a bit closer to the mic');
+      if (!r || !r.ok) { opts.onState && opts.onState('error', (r && r.error) || 'failed'); return toast('Voice: ' + ((r && r.error) || 'failed')); }
+      const t = (r.text || '').trim().replace(/^\[[^\]]*\]\s*/g, '');
+      if (!t || /^\(?(blank_audio|silence|music)\)?$/i.test(t)) { opts.onState && opts.onState('empty'); return toast('I did not hear anything — try again a bit closer to the mic'); }
       onText(t);
     };
-    rec.start(); btn && btn.classList.add('rec'); toast('Listening… press the mic again when you finish');
-  } catch (e) { toast('Microphone not available: ' + e.message); }
+    rec.start(); btn && btn.classList.add('rec'); opts.onState ? opts.onState('listening') : toast('Listening… press the mic again when you finish');
+  } catch (e) { opts.onState && opts.onState('error', 'microphone not available (' + e.message + ')'); toast('Microphone not available: ' + e.message); }
 }
 async function toggleMic() { return recordVoice($('#oMic'), t => sendOrbit(t)); }
 window.app.on('voice-progress', p => { if (p.label === 'ready') return; const el = document.getElementById('voiceProg'); if (el) el.textContent = p.label + ' ' + p.pct + '%'; else if (p.pct % 25 === 0) toast(p.label + ' downloading… ' + p.pct + '%'); });
@@ -584,21 +592,57 @@ async function geminiTranscribe(blob) {
 window.app.on('ask-orbit', text => { showPanel('orbit'); setTimeout(() => { $('#oText').value = 'About this: "' + text.slice(0, 2000) + '"\n'; $('#oText').focus(); }, 60); });
 
 /* ================= Connect AI agents ================= */
-PANELS.agents = { title: 'AI control', render: renderAgents };
+PANELS.agents = { title: 'Connect your AI', render: renderAgents };
+const AI_ICON = { claude: ['#d97757', 'C'], 'claude-code': ['#b4572f', '>_'], codex: ['#10a37f', 'Cx'], cursor: ['#3b3b4f', 'Cu'], windsurf: ['#0ea5a3', 'W'], vscode: ['#2f80ed', 'VS'], gemini: ['#4f7df3', 'G'],
+  web: ['#7c5cff', '🌍'], orbit: ['#ff9a4d', '◎'], scripts: ['#55597a', '{ }'] };
+const aiIcon = id => { const [bg, t] = AI_ICON[id] || ['#55597a', '?']; return `<span class="cxi" style="background:${bg}">${t}</span>`; };
 async function renderAgents(body) {
-  body.className = '';
+  body.className = 'cx';
+  const c = await window.app.agentConfig();
+  const apps = await window.app.aiApps('status').catch(() => []);
+  const found = apps.filter(a => a.installed || a.connected), others = apps.filter(a => !a.installed && !a.connected);
+  const nConn = apps.filter(a => a.connected).length;
+  const row = a => `<div class="cxr${a.connected ? ' on' : ''}">${aiIcon(a.id)}<div class="cxt"><b>${esc(a.name)}</b><small>${a.connected ? '<span class="ok">● Connected</span>' : esc(a.line)}</small></div>
+    ${a.connected ? `<button class="btn sm" data-ai-rm="${a.id}" title="Remove MiniNet from ${esc(a.name)}">Remove</button>` : `<button class="btn sm sun" data-ai-add="${a.id}">Connect</button>`}</div>`;
+  body.innerHTML = `
+    <div class="cxhero ${c.enabled ? (c.paused ? 'paused' : 'live') : 'off'}">
+      <label class="cxsw"><span><b>AI can use this browser</b><small>${!c.enabled ? 'Off — no AI can control it' : c.paused ? 'Paused — AIs wait until you press Resume' : nConn ? `On · ${nConn} app${nConn > 1 ? 's' : ''} connected` : 'On · connect an app below'}</small></span><input type="checkbox" class="tog" id="cxOn" ${c.enabled ? 'checked' : ''}></label>
+      <div class="cxseg"><button data-mode="ask" class="${c.mode !== 'auto' ? 'on' : ''}">Ask me first</button><button data-mode="auto" class="${c.mode === 'auto' ? 'on' : ''}">Let them work</button></div>
+      ${c.enabled ? `<button class="btn wide" id="cxPause">${c.paused ? '▶ Resume AI' : '⏸ Pause all AI'}</button>` : ''}
+    </div>
+    <div class="cxh">Your AI apps <small>${found.length ? 'found on this computer' : 'none found yet'}</small></div>
+    <div class="cxl">${found.map(row).join('') || '<small class="cxnone">No AI apps found. Install one of the apps below, or use MiniNet\'s own AI, Orbit.</small>'}</div>
+    ${others.length ? `<details class="cxmore"><summary>More apps (${others.length})</summary><div class="cxl">${others.map(row).join('')}</div></details>` : ''}
+    <div class="cxh">Also works with</div>
+    <div class="cxl">
+      <div class="cxr">${aiIcon('web')}<div class="cxt"><b>ChatGPT, Claude.ai, Grok</b><small>AI on the web — through a private link</small></div><button class="btn sm" id="cxWeb">Get link</button></div>
+      <div class="cxr">${aiIcon('orbit')}<div class="cxt"><b>Orbit</b><small>MiniNet's own AI — free with Ollama</small></div><button class="btn sm" id="cxOrbit">Open</button></div>
+      <div class="cxr">${aiIcon('scripts')}<div class="cxt"><b>Terminal &amp; scripts</b><small>Any program, over MCP or HTTP</small></div><button class="btn sm" id="cxCopy">Copy</button></div>
+    </div>
+    <details class="cxadv" id="cxAdv"><summary>Advanced — keys, links, port, activity</summary><div id="cxAdvBody"></div></details>`;
+  $('#cxOn').onchange = async e => { await window.app.agentConfig({ enabled: e.target.checked }); setTimeout(() => showPanel('agents'), 300); };
+  body.querySelectorAll('.cxseg [data-mode]').forEach(b => b.onclick = async () => { await window.app.agentConfig({ mode: b.dataset.mode }); toast(b.dataset.mode === 'auto' ? 'Connected AIs can work straight away' : 'AIs will ask you once before they start'); showPanel('agents'); });
+  if ($('#cxPause')) $('#cxPause').onclick = () => { window.app.agentPause(!c.paused); setTimeout(() => showPanel('agents'), 300); };
+  const act = async (id, op) => {
+    const a = apps.find(x => x.id === id);
+    if (op === 'remove' && !confirm(`Remove MiniNet Browser from ${a.name}? It will no longer be able to use this browser.`)) return;
+    const r = await window.app.aiApps(op, id).catch(e => ({ ok: false, error: e.message }));
+    if (r && r.ok) toast(op === 'remove' ? `${a.name}: removed` : `${a.name} connected ✓ — ${r.after}`); else toast(`${a.name}: ${(r && r.error) || 'could not change its settings'}`);
+    showPanel('agents');
+  };
+  body.querySelectorAll('[data-ai-add]').forEach(b => b.onclick = () => act(b.dataset.aiAdd, 'connect'));
+  body.querySelectorAll('[data-ai-rm]').forEach(b => b.onclick = () => act(b.dataset.aiRm, 'remove'));
+  const adv = $('#cxAdv'); let advDone = false;
+  adv.addEventListener('toggle', () => { if (adv.open && !advDone) { advDone = true; renderAgentsAdvanced($('#cxAdvBody')); } });
+  $('#cxWeb').onclick = () => { adv.open = true; setTimeout(() => { const t = document.getElementById('tunBox'); if (t) t.scrollIntoView({ block: 'center', behavior: 'smooth' }); }, 250); };
+  $('#cxOrbit').onclick = () => showPanel('orbit');
+  $('#cxCopy').onclick = async () => { const m = await window.app.mcpConfigs(); window.app.copy(`MiniNet Browser — AI connection\nMCP (HTTP): ${m.http.url}\nHeader: Authorization: Bearer ${m.http.token}\n\nMCP (stdio):\n${JSON.stringify(m.stdio, null, 2)}\n\nPlain HTTP: ${m.curl}`); toast('Copied the connection details — keep them private'); };
+}
+async function renderAgentsAdvanced(body) {
   const c = await window.app.agentConfig();
   const m = await window.app.mcpConfigs();
   body.innerHTML = `
-    <div class="set"><label>Let AI agents control this browser <input type="checkbox" class="tog" id="agOn" ${c.enabled ? 'checked' : ''}></label>
-      <small>${c.enabled ? (c.running ? `<span class="ok">● Running</span> on ${esc(c.url)} — only programs on this computer with your secret key can connect.` : '<span class="bad">● Not running</span>') : 'Off — no AI can control the browser.'}</small>
-      <button class="btn wide" id="agPause" style="margin-top:8px">${c.paused ? '▶ Resume AI control' : '⏸ Pause all AI control'}</button></div>
-
-    <div class="set"><b>Before an AI starts</b>
-      <select class="inp" id="agMode"><option value="ask" ${c.mode !== 'auto' ? 'selected' : ''}>Ask me first — once I allow its plan, it carries on by itself</option><option value="auto" ${c.mode === 'auto' ? 'selected' : ''}>Don't ask — any connected AI can act straight away</option></select>
-      <small>Orbit never needs approval: what you type to it is your permission.</small>
-      ${c.approved.length ? '<div style="margin-top:8px">' + c.approved.map(a => `<div class="pi"><div class="tx"><div>✓ ${esc(a.client)}${a.always ? ' <span class="ok">· always allowed</span>' : ''}</div><small>${esc(a.plan || (a.always ? 'never needs to ask' : 'allowed'))}</small></div><button class="btn sm" data-revoke="${esc(a.client)}">Remove</button></div>`).join('') + '</div>' : ''}</div>
-
+    ${c.approved.length ? '<div class="set"><b>AIs you allowed</b>' + c.approved.map(a => `<div class="pi"><div class="tx"><div>✓ ${esc(a.client)}${a.always ? ' <span class="ok">· always allowed</span>' : ''}</div><small>${esc(a.plan || (a.always ? 'never needs to ask' : 'allowed'))}</small></div><button class="btn sm" data-revoke="${esc(a.client)}">Remove</button></div>`).join('') + '</div>' : ''}
     <div class="set"><b>🌍 Connector link — Claude.ai, ChatGPT &amp; any AI on the internet</b>
       <small>A private, secure web link so cloud AIs (Claude.ai, ChatGPT, Gemini agents…) can use this browser as their eyes and hands. Approval cards still protect you.</small>
       <div id="tunBox"></div></div>
@@ -615,8 +659,6 @@ async function renderAgents(body) {
       <button class="btn sm" data-copy-raw="${esc(`http://127.0.0.1:${c.port}/t/${c.token}/mcp`)}">Copy MCP link</button> <button class="btn sm" data-copy-raw="${esc(`http://127.0.0.1:${c.port}/t/${c.token}/openapi.json`)}">Copy OpenAPI link</button>
       <small style="margin-top:6px">Running a local model? Choose <b>Ollama</b> in Orbit settings and it drives the browser for free.</small></div>
 
-    <div class="set"><b>Claude Desktop</b><small>One click adds MiniNet Browser to Claude's tools. Restart Claude afterwards.</small>
-      <button class="btn sun wide" id="agClaude">Connect Claude Desktop</button></div>
 
     <div class="set"><b>Claude Code</b><small>Run this once in a terminal:</small>
       <div class="codebox">${esc(m.claudeCode.replace(c.token, '<your-key>'))}</div><button class="btn sm" data-copy-raw="${esc(m.claudeCode)}">Copy</button></div>
@@ -636,11 +678,7 @@ async function renderAgents(body) {
     <div class="set" style="border:0"><b>Recent AI activity</b><div id="agLog"></div></div>
     <div class="set" style="border:0"><b>What AI can do here</b><small id="agTools"></small>
       <small style="margin-top:6px">AI can control web pages, tabs and extensions. It can never change MiniNet Browser's own code, read your files, or open local file:// pages.</small></div>`;
-  $('#agOn').onchange = async e => { await window.app.agentConfig({ enabled: e.target.checked }); setTimeout(() => showPanel('agents'), 300); };
-  $('#agPause').onclick = () => window.app.agentPause(!c.paused);
-  $('#agMode').onchange = async e => { await window.app.agentConfig({ mode: e.target.value }); toast(e.target.value === 'auto' ? 'AIs can now act without asking' : 'AIs will ask you first'); };
   body.querySelectorAll('[data-revoke]').forEach(b => b.onclick = async () => { await window.app.agentConfig({ revoke: b.dataset.revoke }); showPanel('agents'); });
-  $('#agClaude').onclick = async () => { try { const r = await window.app.connectClaudeDesktop(); toast('Done! Restart Claude Desktop to use MiniNet Browser.'); } catch (e) { toast('Could not update Claude config: ' + e.message); } };
   body.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => { window.app.copy($('#' + b.dataset.copy).textContent); toast('Copied'); });
   body.querySelectorAll('[data-copy-raw]').forEach(b => b.onclick = () => { window.app.copy(b.dataset.copyRaw); toast('Copied'); });
   $('#agShow').onclick = () => { $('#agTok').textContent = c.token; };
@@ -1024,15 +1062,70 @@ async function renderCodex(body) {
 }
 
 /* ================= speak into any web page ================= */
-// toolbar mic: free voice → the text is typed into whatever box has the cursor in the current page
-function dictateIntoPage() {
-  const btn = document.getElementById('bMic');
-  recordVoice(btn, t => {
-    const tab = typeof active !== 'undefined' && active;
-    if (!tab || !tab.wv) { window.app.copy(t); return toast('Copied what you said: ' + t.slice(0, 60)); }
-    tab.wv.focus(); tab.wv.insertText(t + ' ');
-    toast('Typed: ' + t.slice(0, 80));
+// toolbar mic: "Talk to your AI" — speak, see the words, and send them to the AI you choose (or into the page)
+function typeIntoPage(t) {
+  const tab = typeof active !== 'undefined' && active;
+  if (!tab || !tab.wv || tab.asleep) { window.app.copy(t); return toast('Copied what you said: ' + t.slice(0, 60)); }
+  tab.wv.focus(); tab.wv.insertText(t + ' ');
+  toast('Typed: ' + t.slice(0, 80));
+}
+const VPREF = Object.assign({ to: '', now: false }, load('voicePrefs', {}));
+let vTargets = [], vText = '';
+async function openVoice() {
+  const pop = document.getElementById('voicePop');
+  if (pop.classList.contains('show')) { if (rec && rec.state === 'recording') rec.stop(); else pop.classList.remove('show'); return; }
+  vTargets = [...(await window.app.voiceTargets().catch(() => [])), { id: 'orbit', label: 'Orbit', sub: "MiniNet's own AI", kind: 'orbit' }, { id: 'page', label: 'This page', sub: 'type it into the box you clicked', kind: 'page' }];
+  if (!vTargets.some(t => t.id === VPREF.to)) VPREF.to = vTargets[0].id;
+  vText = '';
+  pop.innerHTML = `<div class="vh"><b>Talk to your AI</b><small>Free voice, on this computer</small></div>
+    <div class="vto">${vTargets.map(t => `<button data-to="${esc(t.id)}" class="${t.id === VPREF.to ? 'on' : ''}" title="${esc(t.sub)}">${esc(t.label)}</button>`).join('')}</div>
+    <div class="vsub" id="vSub"></div>
+    <button class="vmic" id="vMic" title="Press to stop"><span class="ring" id="vRing"></span><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+    <div class="vstate" id="vState">Starting the microphone…</div>
+    <textarea id="vTxt" class="inp" rows="3" placeholder="What you say appears here — you can fix it before sending"></textarea>
+    <div class="vopts"><label><input type="checkbox" id="vNow" ${VPREF.now ? 'checked' : ''}> Send right away</label><label><input type="checkbox" id="vTr" ${orbit.voiceTranslate ? 'checked' : ''}> Translate to English</label></div>
+    <div class="vact"><button class="btn sm" id="vAgain">Speak again</button><button class="btn sm sun" id="vSend" disabled>Send</button></div>`;
+  pop.classList.add('show');
+  const sub = () => { const t = vTargets.find(x => x.id === VPREF.to); document.getElementById('vSub').textContent = t ? 'To ' + t.sub : ''; document.getElementById('vSend').textContent = 'Send to ' + (t ? t.label : ''); };
+  sub();
+  pop.querySelectorAll('[data-to]').forEach(b => b.onclick = () => { VPREF.to = b.dataset.to; store('voicePrefs', VPREF); pop.querySelectorAll('[data-to]').forEach(x => x.classList.toggle('on', x === b)); sub(); });
+  document.getElementById('vNow').onchange = e => { VPREF.now = e.target.checked; store('voicePrefs', VPREF); };
+  document.getElementById('vTr').onchange = e => { orbit.voiceTranslate = e.target.checked; store('orbit', orbit); };
+  const txt = document.getElementById('vTxt');
+  txt.oninput = () => { document.getElementById('vSend').disabled = !txt.value.trim(); };
+  txt.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendVoice(); } if (e.key === 'Escape') pop.classList.remove('show'); };
+  document.getElementById('vSend').onclick = sendVoice;
+  document.getElementById('vAgain').onclick = () => listenVoice();
+  document.getElementById('vMic').onclick = () => { if (rec && rec.state === 'recording') rec.stop(); else listenVoice(); };
+  listenVoice();
+}
+function listenVoice() {
+  const st = document.getElementById('vState'), ring = document.getElementById('vRing'), mic = document.getElementById('vMic');
+  recordVoice(document.getElementById('bMic'), t => {
+    const txt = document.getElementById('vTxt'); if (!txt) return;
+    txt.value = (txt.value.trim() ? txt.value.trim() + ' ' : '') + t; txt.dispatchEvent(new Event('input'));
+    st.textContent = 'Got it. Check the words, then send.'; mic.classList.remove('live'); ring.style.transform = 'scale(1)';
+    if (VPREF.now) sendVoice(); else txt.focus();
+  }, {
+    onLevel: v => { ring.style.transform = `scale(${1 + v * 0.9})`; },
+    onState: (s, err) => {
+      if (!st) return;
+      mic.classList.toggle('live', s === 'listening');
+      st.textContent = s === 'listening' ? 'Listening… press the mic when you finish' : s === 'working' ? 'Writing down what you said…' : s === 'empty' ? 'I did not hear anything — press the mic and try again' : s === 'error' ? 'Voice: ' + err : '';
+    }
   });
 }
-document.getElementById('bMic') && (document.getElementById('bMic').onclick = dictateIntoPage);
-window.addEventListener('keydown', e => { if (e.ctrlKey && e.shiftKey && e.code === 'Space') { e.preventDefault(); dictateIntoPage(); } });
+async function sendVoice() {
+  const txt = document.getElementById('vTxt'), t = txt && txt.value.trim(); if (!t) return;
+  const target = vTargets.find(x => x.id === VPREF.to) || vTargets[0];
+  const pop = document.getElementById('voicePop'), st = document.getElementById('vState'), btn = document.getElementById('vSend');
+  if (target.kind === 'orbit') { pop.classList.remove('show'); showPanel('orbit'); return sendOrbit(t); }
+  if (target.kind === 'page') { pop.classList.remove('show'); return typeIntoPage(t); }
+  btn.disabled = true; st.textContent = `Sending to ${target.label}…`;
+  const r = await window.app.voiceSend({ target, text: t }).catch(e => ({ ok: false, error: e.message }));
+  if (r && r.ok) { toast('Sent to ' + r.where); pop.classList.remove('show'); }
+  else { st.textContent = 'Not sent: ' + ((r && r.error) || 'failed'); btn.disabled = false; }
+}
+document.getElementById('bMic') && (document.getElementById('bMic').onclick = openVoice);
+window.addEventListener('keydown', e => { if (e.ctrlKey && e.shiftKey && e.code === 'Space') { e.preventDefault(); openVoice(); } });
+document.addEventListener('mousedown', e => { const p = document.getElementById('voicePop'); if (p && p.classList.contains('show') && !e.target.closest('#voicePop') && !e.target.closest('#bMic')) { if (rec && rec.state === 'recording') rec.stop(); p.classList.remove('show'); } });

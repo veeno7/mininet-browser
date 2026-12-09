@@ -61,8 +61,19 @@ async function tabWC(tab) {
     return { tab: p, wc: webContents.fromId(p.wcId) };
   }
   const tabs = await shellReq('list');
-  const t = tab == null ? tabs.find(x => x.active) : tabs.find(x => x.id === +tab);
+  let t = tab == null ? tabs.find(x => x.active) : tabs.find(x => x.id === +tab);
   if (!t) throw new Error(tab == null ? 'No active tab' : `No tab with id ${tab}. Use list_tabs.`);
+  if (t.asleep || !t.wcId) {
+    t = await shellReq('wake', { id: t.id });
+    const w0 = t.wcId ? webContents.fromId(t.wcId) : null;
+    if (w0) {   // a freshly woken tab reports "not loading" for a moment before its page starts: wait for the page itself
+      const end = Date.now() + 20000;
+      while (Date.now() < end && (w0.isLoading() || !w0.getURL() || w0.getURL() === 'about:blank' || w0.isLoadingMainFrame())) await sleep(150);
+      const drawn = Date.now() + 6000;   // apps like Instagram draw their page a moment after it has "loaded"
+      while (Date.now() < drawn) { const n = await fjs(w0.mainFrame, `(document.body && document.body.innerText || '').trim().length`).catch(() => 0); if (n > 20) break; await sleep(300); }
+      await sleep(150);
+    }
+  }   // a sleeping tab wakes up for the AI
   const wc = t.wcId ? webContents.fromId(t.wcId) : null;
   if (!wc || wc.isDestroyed()) throw new Error('That tab is not ready yet, try again in a moment.');
   return { tab: t, wc };
@@ -257,12 +268,25 @@ const TAB = { tab: { type: 'integer', description: 'Tab id from list_tabs. Leave
 const TOOLS = {
   list_tabs: {
     description: 'List open tabs with their ids, titles and addresses. The active tab is marked.',
-    schema: {}, run: async () => text((await shellReq('list')).map(t => { const o = busyOwnerOf(t.id); return { id: t.id, active: t.active, title: t.title, url: displayUrl(t.url), loading: t.loading, ...(o ? { ai_working_here: o.client } : {}) }; }).concat(popupsFn().map(p => ({ id: p.id, title: p.title, url: p.url, loading: p.loading, popup_window: true }))))
+    schema: {}, run: async () => text((await shellReq('list')).map(t => { const o = busyOwnerOf(t.id); return { id: t.id, active: t.active, title: t.title, url: displayUrl(t.url), loading: t.loading, ...(t.asleep ? { asleep: 'yes (wakes up when used)' } : {}), ...(t.by && !t.mine ? { opened_by: t.by } : {}), ...(o ? { ai_working_here: o.client } : {}) }; }).concat(popupsFn().map(p => ({ id: p.id, title: p.title, url: p.url, loading: p.loading, popup_window: true }))))
   },
   open_tab: {
     description: 'Open a new tab. Accepts a web address (example.com), a search phrase, or a MiniNet Chat address (chirp.mini / talk.mini). Returns the new tab id.',
     schema: { url: { type: 'string' }, background: { type: 'boolean', description: 'Open without switching to it' } }, required: ['url'],
-    run: async a => { const t = await shellReq('open', { url: checkNavUrl(a.url), background: !!a.background }); const wc = webContents.fromId(t.wcId); if (wc) await waitLoad(wc); return text({ opened: t.id, title: wc ? wc.getTitle() : '', url: wc ? displayUrl(wc.getURL()) : a.url }); }
+    run: async (a, client) => {
+      const url = checkNavUrl(a.url);
+      // apps that only work in ONE tab (WhatsApp Web, Telegram…): use the tab that already has it
+      const one = SINGLE_TAB_APP.exec(/^[a-z]+:\/\//i.test(url) ? url : 'https://' + url);
+      if (one) {
+        const have = (await shellReq('list')).find(t => { try { return new URL(t.url).hostname === one[1]; } catch { return false; } });
+        if (have) { const { wc } = await tabWC(have.id); return text({ opened: have.id, reused: true, note: `${one[1]} only works in one tab, so the tab that already has it was used.`, title: wc.getTitle(), url: displayUrl(wc.getURL()) }); }
+      }
+      await makeRoomFor(client);
+      const t = await shellReq('open', { url, background: !!a.background, by: client || 'AI' });
+      noteAiTab(t.id, client);
+      const wc = webContents.fromId(t.wcId); if (wc) await waitLoad(wc);
+      return text({ opened: t.id, title: wc ? wc.getTitle() : '', url: wc ? displayUrl(wc.getURL()) : a.url });
+    }
   },
   navigate: {
     description: 'Go to an address, search phrase or MiniNet address in a tab (active tab by default), and wait for it to load.',
@@ -760,6 +784,7 @@ Object.assign(TOOLS, {
       const allPassed = m.criteria.every(c => c.status === 'passed');
       m.status = a.gave_up ? 'failed' : allPassed ? 'verified' : 'unverified';
       activeMission.delete(client); saveMission(m, true);
+      setTimeout(() => tidyAiTabs(client, 'finished').catch(() => {}), 1500);
       return text(missionSummary(m));
     }
   },
@@ -983,6 +1008,47 @@ async function ensureApproved(client, name, args) {
   throw new Error('The browser owner did not allow ' + client + ' to control the browser.' + (r && r.reason ? ' They said: ' + r.reason : '') + ' Use request_permission to explain your plan, then wait for approval.');
 }
 
+/* ---------------- AI tabs tidy themselves up ----------------
+   Tabs an AI opens are the AI's until the owner opens them. When the AI finishes its mission, or has been quiet for
+   10 minutes, they close by themselves (Ctrl+Shift+T reopens). An AI keeps at most 5 at once. Never closed: a tab the
+   owner opened or clicked, the tab on screen, and a tab an AI asked MiniNet to keep watching (wake_me). */
+const SINGLE_TAB_APP = /^https?:\/\/(web\.whatsapp\.com|web\.telegram\.org|app\.slack\.com)\b/i;
+const AI_TAB_MAX = 5, AI_TAB_IDLE = 10 * 60 * 1000;
+const aiTabs = new Map();   // tab id -> { client, at }
+// Orbit (MiniNet's own assistant) works where the owner tells it, so its tabs are the owner's and never tidied away
+function noteAiTab(id, client) { if (/^Orbit( · Helper \d+)?$/.test(String(client || ''))) return; aiTabs.set(id, { client: client || 'AI', at: Date.now() }); }
+function watchedTabs() { try { return new Set(wake._test.watches().filter(w => w.status === 'watching').flatMap(w => [w.tab, w.lastTab]).filter(x => x != null).map(Number)); } catch { return new Set(); } }
+async function aiTabsOf(client) {
+  const live = await shellReq('list'); const ids = new Set(live.map(t => t.id));
+  for (const id of aiTabs.keys()) if (!ids.has(id)) aiTabs.delete(id);
+  const watched = watchedTabs();
+  return live.filter(t => { const a = aiTabs.get(t.id); return a && a.client === client && !t.mine && !watched.has(t.id) && !t.audible; })
+    .map(t => ({ ...t, lastUse: Math.max(aiTabs.get(t.id).at, ...[...owners.values()].map(o => o.tabs.get(t.id) || 0)) }));
+}
+async function tidyAiTabs(client, why) {
+  // when the AI finishes, the tab on screen usually shows its result: that one stays (it closes later if nobody uses it)
+  const mine = (await aiTabsOf(client)).filter(t => !(why === 'finished' && t.active)); if (!mine.length) return [];
+  const ids = mine.map(t => t.id);
+  const gone = await shellReq('closeMany', { ids, why: `${client} ${why === 'finished' ? 'finished' : 'went quiet'} — closed its {n} tab(s)` });
+  for (const id of gone) aiTabs.delete(id);
+  return gone;
+}
+async function makeRoomFor(client) {
+  const mine = (await aiTabsOf(client || 'AI')).sort((x, y) => x.lastUse - y.lastUse);
+  const extra = mine.length - (AI_TAB_MAX - 1);
+  if (extra > 0) { const ids = mine.slice(0, extra).map(t => t.id); const gone = await shellReq('closeMany', { ids, why: `${client} keeps at most ${AI_TAB_MAX} tabs — closed its oldest {n}` }); for (const id of gone) aiTabs.delete(id); }
+}
+setInterval(async () => {
+  try {
+    const clients = new Set([...aiTabs.values()].map(a => a.client));
+    for (const c of clients) {
+      if ((inFlight.get(c) || 0) > 0 || Date.now() - (lastSeen.get(c) || 0) < AI_TAB_IDLE) continue;
+      if (activeMission.has(c)) continue;   // a mission still running: its AI may be woken to carry on
+      await tidyAiTabs(c, 'idle');
+    }
+  } catch {}
+}, 60000).unref?.();
+
 /* ---------------- many AIs at once: each AI (and each helper agent) works in its own tab ---------------- */
 const owners = new Map();            // owner key -> { tab (current), tabs: Map(tabId -> last use), client, at, color }
 const IDLE_MS = 3 * 60 * 1000;       // an AI that has been quiet this long gives its tabs back
@@ -1044,7 +1110,9 @@ async function ownTab(key, client) {
   const act = tabs.find(t => t.active);
   const other = act && busyOwnerOf(act.id, key);
   if (act && !other) { claim(key, client, act.id); return { id: act.id }; }
-  const t = await shellReq('open', { url: '', background: true });
+  await makeRoomFor(client);
+  const t = await shellReq('open', { url: '', background: true, by: client });
+  noteAiTab(t.id, client);
   claim(key, client, t.id);
   return { id: t.id, note: `${other ? other.client + ' is working in tab ' + other.tab : 'Another AI is busy'}, so you were given your own tab ${t.id} (in the background). Keep using it — pass tab ids to work in several tabs at once.` };
 }
@@ -1078,7 +1146,12 @@ async function callInner(name, args = {}, client = 'AI agent', ownerKey) {
   // identity vault: while MiniNet types a saved password into a page, AIs are kept out of that site's tabs and out of
   // page code everywhere; pages that kept the password in the same document stay closed to code and screenshots
   if (identity.watching()) { let gwc = null; if (args.tab != null) { try { gwc = (await tabWC(args.tab)).wc; } catch {} } identity.guard(name, gwc); }
-  if (args.tab != null && +args.tab < 1000) shellReq('follow', { id: +args.tab }).catch(() => {});
+  const followTab = args.tab != null && +args.tab < 1000 ? +args.tab : null;
+  if (followTab != null) shellReq('follow', { id: followTab }).catch(() => {});
+  try { return await callTool(name, t, args, client, key, note); }
+  finally { if (followTab != null) shellReq('follow', { id: followTab, done: true }).catch(() => {}); }
+}
+async function callTool(name, t, args, client, key, note) {
   // passwords and codes the AI types never end up in the activity bar, the audit log or a mission record
   if (name === 'type' && args.text != null && await typeIsSensitive(args)) Object.defineProperty(args, '__secret', { value: true, enumerable: false });
   const popsBefore = new Set(popupsFn().map(p => p.id));
@@ -1090,7 +1163,7 @@ async function callInner(name, args = {}, client = 'AI agent', ownerKey) {
     let r;
     if (m && m.status === 'running' && !MISSION_TOOLS.has(name)) { checkMissionLimits(m, name, args || {}); r = await recordStep(m, name, args || {}, () => t.run(args || {}, client)); }
     else r = await runHealing(name, t, args || {}, client);
-    if (name === 'open_tab') { try { const id = JSON.parse(r.content[0].text).opened; if (id) { claim(key, client, id); shellReq('follow', { id }).catch(() => {}); } } catch {} }
+    if (name === 'open_tab') { try { const id = JSON.parse(r.content[0].text).opened; if (id) { claim(key, client, id); shellReq('follow', { id, show: true }).catch(() => {}); } } catch {} }
     if (name === 'switch_tab') claim(key, client, +args.tab);
     if (args.tab != null && dialogLog.has(+args.tab)) { note = (note ? note + ' ' : '') + dialogLog.get(+args.tab).join('; ') + '. (Use answer_dialog first to choose Cancel or a different answer.)'; dialogLog.delete(+args.tab); }
     const newPops = popupsFn().filter(p => !popsBefore.has(p.id));

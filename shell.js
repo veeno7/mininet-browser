@@ -11,7 +11,7 @@ function load(k, d) { try { const v = JSON.parse(localStorage.getItem('mb.' + k)
 function store(k, v) { try { localStorage.setItem('mb.' + k, JSON.stringify(v)); } catch {} }
 const settings = Object.assign({
   theme: 'sunset', engine: 'google', home: 'start', homeUrl: '', startup: 'restore',
-  adblock: true, datasaver: false, bookbar: true, sidebar: true, followAI: true
+  adblock: true, datasaver: false, bookbar: true, sidebar: true, followAI: true, sleepAfter: 10
 }, load('settings', {}));
 let bookmarks = load('bookmarks', [
   { url: 'mini://home.mini', title: 'MiniNet Chat' },
@@ -71,6 +71,15 @@ function display(url) {
   }
   return url;
 }
+// a site's own letter on a colour of its own — shown when its icon can't be loaded (offline, blocked, slow internet)
+function letterIcon(u) {
+  let h = ''; try { h = new URL(/^[a-z]+:\/\//i.test(u) ? u : 'https://' + u).hostname.replace(/^www\./, ''); } catch { h = String(u || '?'); }
+  const ch = (h.split('.').slice(-2, -1)[0] || h || '?')[0].toUpperCase();
+  let n = 0; for (const c of h) n = (n * 31 + c.charCodeAt(0)) >>> 0;
+  const hue = n % 360;
+  return 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="hsl(${hue},62%,46%)"/><text x="16" y="21.5" text-anchor="middle" font-family="Segoe UI,system-ui,sans-serif" font-size="17" font-weight="700" fill="#fff">${ch}</text></svg>`);
+}
+function siteName(u) { try { const x = new URL(u); if (!/^https?:$/.test(x.protocol)) return ''; return x.hostname.replace(/^www\./, '') + (x.pathname.length > 1 ? x.pathname.replace(/\/$/, '').slice(0, 30) : ''); } catch { return ''; } }
 function favicon(url) {
   if (!url) return 'icon.png';
   if (url.startsWith('mini://') || url.startsWith(MININET) || url.startsWith(START)) return 'icon.png';
@@ -79,25 +88,53 @@ function favicon(url) {
 
 /* ---------------- tabs ---------------- */
 let tabs = [], active = null, closed = [];
+const aiActing = new Map();   // tab id -> { n: AI actions running there now, end: when the last one finished }
 let seq = 0;
-function newTab(url, { background = false, after = true } = {}) {
-  const t = { id: ++seq, url: url || startUrl(), title: 'New tab', fav: null, loading: true, zoom: 0 };
+// asleep: the tab keeps its place, title and icon but has no page running (no memory, no CPU) until it is opened
+function newTab(url, { background = false, after = true, asleep = false, title = '', fav = null } = {}) {
+  const t = { id: ++seq, url: url || startUrl(), title: title || 'New tab', fav, loading: !asleep, zoom: 0, seen: Date.now(), born: Date.now() };
+  if (asleep && (background || active)) { t.asleep = true; t.loading = false; t.wv = document.createElement('webview'); }
+  else mountWebview(t);
+  const idx = after && active ? tabs.indexOf(active) + 1 : tabs.length;
+  tabs.splice(idx, 0, t);
+  if (!background || (!active && !t.asleep)) activate(t); else renderTabs();
+  saveSession();
+  return t;
+}
+function mountWebview(t) {
   const wv = document.createElement('webview');
   wv.setAttribute('partition', PARTITION);
   wv.setAttribute('allowpopups', '');
   wv.setAttribute('webpreferences', 'contextIsolation=yes');
   wv.src = t.url;
-  t.wv = wv;
+  if (t === active) wv.classList.add('on');
+  t.wv = wv; t.asleep = false; t.loading = true;
   $('#views').appendChild(wv);
   wireWebview(t);
-  const idx = after && active ? tabs.indexOf(active) + 1 : tabs.length;
-  tabs.splice(idx, 0, t);
-  if (!background || !active) activate(t); else renderTabs();
-  saveSession();
-  return t;
 }
+// Sleep: the page is closed to free memory; the tab stays. It wakes (reloads) when opened or when an AI uses it.
+const NEVER_SLEEP = /^https:\/\/(web\.whatsapp\.com|web\.telegram\.org|app\.slack\.com|discord\.com\/channels|meet\.google\.com|teams\.microsoft\.com|.*\.zoom\.us)\//i;
+function canSleep(t) {
+  if (t.asleep || t === active || t.agent || NEVER_SLEEP.test(t.url || '') || (t.url || '').startsWith(START)) return false;
+  try { if (t.wv.isCurrentlyAudible()) return false; } catch {}
+  return true;
+}
+function sleepTab(t) {
+  if (!canSleep(t)) return false;
+  try { t.wv.remove(); } catch {}
+  t.wv = document.createElement('webview'); t.asleep = true; t.loading = false;
+  renderTabs(); return true;
+}
+function wakeTab(t) { if (t && t.asleep) { mountWebview(t); renderTabs(); } return t; }
+setInterval(() => {
+  const mins = +settings.sleepAfter; if (!mins) return;
+  for (const t of tabs) if (!t.asleep && t !== active && Date.now() - (t.seen || 0) > mins * 60000) sleepTab(t);
+}, 60000);
 function activate(t) {
-  active = t;
+  if (typeof lastHuman === 'number' && Date.now() - lastHuman < 1200) t.mine = true;   // you opened it yourself
+  if (active && active !== t) active.seen = Date.now();
+  active = t; t.seen = Date.now();
+  wakeTab(t);
   tabs.forEach(x => x.wv.classList.toggle('on', x === t));
   renderTabs(); updateToolbar();
   if (!t.url || t.url.startsWith(START)) setTimeout(() => $('#addr').focus(), 30);
@@ -117,17 +154,19 @@ function renderTabs() {
   box.innerHTML = '';
   tabs.forEach(t => {
     const el = document.createElement('div');
-    el.className = 'tab' + (t === active ? ' on' : '') + (narrow ? ' narrow' : '') + (t.agent ? ' agent' : '');
+    el.className = 'tab' + (t === active ? ' on' : '') + (narrow ? ' narrow' : '') + (t.agent ? ' agent' : '') + (t.asleep ? ' asleep' : '') + (t.by && !t.mine ? ' byai' : '');
     if (t.agent) el.style.setProperty('--agc', t.agentColor || '#2dd4bf');
-    el.title = t.title + '\n' + display(t.url);
+    el.title = t.title + '\n' + display(t.url) + (t.asleep ? '\nSleeping to save memory — click to wake it' : '') + (t.by && !t.mine ? '\nOpened by ' + t.by + ' (closes by itself when it is done)' : '');
     el.innerHTML = (t.loading ? '<span class="spin"></span>' : `<img class="fav" src="${esc(t.fav || favicon(display(t.url) || t.url))}">`) +
       (t.agent ? `<span class="ag" style="background:${esc(t.agentColor || '#2dd4bf')}" title="${esc(t.agent)} is working in this tab">${esc(t.agent)}</span>` : '') +
       `<span class="tt">${esc(t.title)}</span><button class="x" title="Close tab (Ctrl+W)"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>`;
-    el.onmousedown = e => { if (e.button === 1) { e.preventDefault(); closeTab(t); } else if (e.button === 0 && !e.target.closest('.x')) activate(t); };
+    el.onmousedown = e => { if (e.button === 1) { e.preventDefault(); closeTab(t); } else if (e.button === 0 && !e.target.closest('.x')) { t.mine = true; activate(t); } };
     el.querySelector('.x').onclick = e => { e.stopPropagation(); closeTab(t); };
-    const img = el.querySelector('img'); if (img) img.onerror = () => { img.src = 'icon.png'; };
+    const img = el.querySelector('img'); if (img) img.onerror = () => { img.onerror = null; img.src = letterIcon(display(t.url) || t.url); };
     box.appendChild(el);
+    if (t === active) requestAnimationFrame(() => { try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {} });
   });
+  const n = $('#tabCount'); if (n) { n.textContent = tabs.length; n.parentElement.style.display = tabs.length > 6 ? '' : 'none'; }
   document.title = active ? active.title + ' — MiniNet Browser' : 'MiniNet Browser';
 }
 function wireWebview(t) {
@@ -157,6 +196,41 @@ function wireWebview(t) {
   wv.addEventListener('found-in-page', e => { const r = e.result; if (r.finalUpdate !== false) $('#findN').textContent = r.matches ? `${r.activeMatchOrdinal}/${r.matches}` : '0/0'; });
   wv.addEventListener('dom-ready', () => { if (t.zoom) wv.setZoomLevel(t.zoom); }, { once: false });
 }
+
+// The owner clicked into a page: a tab an AI opened becomes theirs too, so it is never tidied away while they use it.
+// (Focus that comes from an AI's own clicks — while it acts there, or within 2 s — does not count.)
+document.addEventListener('focusin', e => {
+  if (!e.target || e.target.tagName !== 'WEBVIEW') return;
+  const t = tabs.find(x => x.wv === e.target); if (!t || !t.by || t.mine) return;
+  const a = aiActing.get(t.id);
+  if (a && (a.n > 0 || Date.now() - a.end < 2000)) return;
+  t.mine = true; renderTabs();
+});
+/* ---------------- all tabs: a searchable list, and tidy-up buttons ---------------- */
+$('#tabs').addEventListener('wheel', e => { if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) { e.preventDefault(); $('#tabs').scrollLeft += e.deltaY; } }, { passive: false });
+function openTabList() {
+  const box = $('#tabPop');
+  if (box.classList.contains('show')) { box.classList.remove('show'); return; }
+  const paint = q => {
+    const ql = (q || '').toLowerCase();
+    const list = tabs.filter(t => !ql || (t.title + ' ' + display(t.url)).toLowerCase().includes(ql));
+    const awake = tabs.filter(t => !t.asleep).length, ai = tabs.filter(t => t.by && !t.mine).length;
+    $('#tpList').innerHTML = list.map(t => `<div class="tpi${t === active ? ' on' : ''}${t.asleep ? ' asleep' : ''}" data-id="${t.id}"><img src="${esc(t.fav || favicon(display(t.url) || t.url))}"><span class="tt">${esc(t.title)}<small>${esc(display(t.url).replace(/^https?:\/\//, '').slice(0, 60))}</small></span>${t.asleep ? '<i title="Sleeping — uses no memory">zz</i>' : ''}${t.by && !t.mine ? `<i class="ai" title="Opened by ${esc(t.by)}">AI</i>` : ''}<button class="x" data-x="${t.id}" title="Close">×</button></div>`).join('') || '<small style="padding:10px;display:block">No tab matches</small>';
+    $('#tpInfo').textContent = `${tabs.length} tabs · ${awake} awake · ${tabs.length - awake} sleeping${ai ? ' · ' + ai + ' opened by AI' : ''}`;
+    $('#tpList').querySelectorAll('.tpi').forEach(el => { const t = tabs.find(x => x.id === +el.dataset.id), i = el.querySelector('img'); if (i && t) i.onerror = () => { i.onerror = null; i.src = letterIcon(display(t.url) || t.url); }; });
+    $('#tpList').querySelectorAll('.tpi').forEach(el => el.onclick = e => { if (e.target.closest('[data-x]')) return; const t = tabs.find(x => x.id === +el.dataset.id); if (t) { t.mine = true; activate(t); } box.classList.remove('show'); });
+    $('#tpList').querySelectorAll('[data-x]').forEach(b => b.onclick = () => { const t = tabs.find(x => x.id === +b.dataset.x); if (t) closeTab(t); paint($('#tpQ').value); });
+  };
+  box.innerHTML = `<input id="tpQ" class="inp" placeholder="Search your tabs"><div id="tpInfo"></div><div id="tpList"></div>
+    <div class="tpAct"><button class="btn sm" id="tpSleep">Sleep the others</button><button class="btn sm" id="tpAI">Close AI tabs</button><button class="btn sm" id="tpDup">Close duplicates</button></div>`;
+  box.classList.add('show'); paint(''); setTimeout(() => $('#tpQ').focus(), 30);
+  $('#tpQ').oninput = e => paint(e.target.value);
+  $('#tpSleep').onclick = () => { const n = tabs.filter(sleepTab).length; toast(n ? `${n} tab${n > 1 ? 's' : ''} put to sleep — memory freed` : 'Nothing to put to sleep'); paint($('#tpQ').value); };
+  $('#tpAI').onclick = () => { const g = tabs.filter(t => t.by && !t.mine && t !== active && !t.agent); g.forEach(closeTab); toast(g.length ? `Closed ${g.length} AI tab${g.length > 1 ? 's' : ''} — Ctrl+Shift+T reopens` : 'No finished AI tabs to close'); paint($('#tpQ').value); };
+  $('#tpDup').onclick = () => { const seen = new Set(); const g = []; for (const t of [active, ...tabs.filter(x => x !== active)]) { if (!t) continue; const k = t.url.replace(/#.*$/, ''); if (seen.has(k) && !t.agent) g.push(t); else seen.add(k); } g.forEach(closeTab); toast(g.length ? `Closed ${g.length} duplicate tab${g.length > 1 ? 's' : ''}` : 'No duplicates'); paint($('#tpQ').value); };
+}
+$('#tabListBtn').onclick = e => { e.stopPropagation(); openTabList(); };
+document.addEventListener('mousedown', e => { const b = $('#tabPop'); if (b.classList.contains('show') && !e.target.closest('#tabPop') && !e.target.closest('#tabListBtn')) b.classList.remove('show'); });
 
 /* ---------------- toolbar ---------------- */
 function updateToolbar() {
@@ -251,7 +325,7 @@ function renderBookbar() {
     const b = bookmarks[+el.dataset.i];
     el.onmousedown = e => { if (e.button === 1) { e.preventDefault(); newTab(resolve(b.url), { background: true }); } };
     el.onclick = e => e.ctrlKey ? newTab(resolve(b.url), { background: true }) : go(resolve(b.url));
-    el.querySelector('img').onerror = function () { this.src = 'icon.png'; };
+    el.querySelector('img').onerror = function () { this.onerror = null; this.src = letterIcon(b.url); };
   });
 }
 
@@ -264,7 +338,7 @@ function renderSide() {
   box.querySelectorAll('.sb[data-url]').forEach(el => {
     el.onclick = () => openSide(el.dataset.url);
     el.oncontextmenu = e => { e.preventDefault(); if (el.dataset.i !== undefined && confirm('Remove ' + sideSites[+el.dataset.i].title + ' from the sidebar?')) { sideSites.splice(+el.dataset.i, 1); store('sideSites', sideSites); renderSide(); } };
-    const img = el.querySelector('img'); img.onerror = () => { img.src = 'icon.png'; };
+    const img = el.querySelector('img'); img.onerror = () => { img.onerror = null; img.src = /^mini:/.test(el.dataset.url) ? 'icon.png' : letterIcon(el.dataset.url); };
   });
   box.querySelector('.add').onclick = () => {
     const d = active && display(active.url);
@@ -280,6 +354,10 @@ function openSide(url) {
   if (existing) activate(existing); else newTab(resolve(url));
 }
 $$('#side [data-panel], #toolbar [data-panel]').forEach(b => b.onclick = () => togglePanel(b.dataset.panel));
+// the less-used panels live in one small "More" menu, so the sidebar stays short and calm
+$('#sideMoreBtn').onclick = e => { e.stopPropagation(); $('#sideMore').classList.toggle('show'); };
+$$('#sideMore [data-panel]').forEach(b => b.addEventListener('click', () => $('#sideMore').classList.remove('show')));
+document.addEventListener('mousedown', e => { if (!e.target.closest('#sideMore') && !e.target.closest('#sideMoreBtn')) $('#sideMore').classList.remove('show'); });
 
 /* ---------------- history ---------------- */
 let histTimer;
@@ -316,6 +394,7 @@ function showPanel(name) {
   $('#panel').classList.add('open');
   $('#panel').classList.toggle('wide', !!(PANELS[name] && PANELS[name].wide));
   $$('#side [data-panel], #toolbar [data-panel]').forEach(b => b.classList.toggle('on', b.dataset.panel === name));
+  $('#sideMoreBtn').classList.toggle('on', !!document.querySelector('#sideMore [data-panel="' + name + '"]'));
   const body = $('#panelBody');
   body.className = '';
   if (PANELS[name]) { $('#panelTitle').textContent = PANELS[name].title; PANELS[name].render(body); return; }
@@ -344,7 +423,7 @@ function showPanel(name) {
       });
       $('#hl').innerHTML = html || '<p style="color:var(--dim)">Nothing here.</p>';
       $('#hl').querySelectorAll('.pi').forEach(el => el.onclick = () => go(el.dataset.u));
-      $('#hl').querySelectorAll('img').forEach(i => i.onerror = () => i.src = 'icon.png');
+      $('#hl').querySelectorAll('.pi').forEach(el => { const i = el.querySelector('img'); if (i) i.onerror = () => { i.onerror = null; i.src = letterIcon(el.dataset.u); }; });
     };
     $('#hq').oninput = paint; paint();
     $('#hClear').onclick = () => { if (confirm('Clear all browsing history?')) { history = []; store('history', []); showPanel('history'); toast('History cleared'); } };
@@ -373,6 +452,7 @@ function showPanel(name) {
         <option value="home" ${settings.startup === 'home' ? 'selected' : ''}>Open the home page</option></select></div>
       <div class="set"><label>Block ads &amp; trackers <input type="checkbox" class="tog" id="sAd" ${settings.adblock ? 'checked' : ''}></label><small>Pages load faster and use less data. ${blocked.ad} blocked this session.</small></div>
       <div class="set"><label>Data saver <input type="checkbox" class="tog" id="sData" ${settings.datasaver ? 'checked' : ''}></label><small>Stops images and videos from loading to save mobile data. ${blocked.data} blocked this session.</small></div>
+      <div class="set"><b>Save memory: sleep tabs I haven't used for</b><select class="inp" id="sSleep">${[[10, '10 minutes (recommended)'], [30, '30 minutes'], [60, '1 hour'], [0, 'Never']].map(([v, l]) => `<option value="${v}" ${+settings.sleepAfter === v ? 'selected' : ''}>${l}</option>`).join('')}</select><small>A sleeping tab keeps its place and title and uses no memory; it wakes when you click it or an AI uses it. WhatsApp, calls and tabs playing sound never sleep. Tabs an AI opened close by themselves when it is done.</small></div>
       <div class="set"><label>Show what AIs are doing on my screen <input type="checkbox" class="tog" id="sFollow" ${settings.followAI ? 'checked' : ''}></label><small>The tab an AI is working in comes to the front; when several AIs work at once, Team view shows them all side by side.</small></div>
       <div class="set"><label>Show bookmarks bar <input type="checkbox" class="tog" id="sBar" ${settings.bookbar ? 'checked' : ''}></label></div>
       <div class="set"><label>Show sidebar <input type="checkbox" class="tog" id="sSide" ${settings.sidebar ? 'checked' : ''}></label></div>
@@ -386,6 +466,7 @@ function showPanel(name) {
     $('#sHome').onchange = e => { settings.home = e.target.value; $('#sHomeUrl').style.display = settings.home === 'custom' ? 'block' : 'none'; saveSettings(); };
     $('#sHomeUrl').onchange = e => { settings.homeUrl = e.target.value.trim(); saveSettings(); };
     $('#sStartup').onchange = e => { settings.startup = e.target.value; saveSettings(); };
+    $('#sSleep').onchange = e => { settings.sleepAfter = +e.target.value; saveSettings(); toast(+e.target.value ? 'Unused tabs will sleep after ' + e.target.selectedOptions[0].textContent.replace(' (recommended)', '') : 'Tabs will never sleep'); };
     $('#sAd').onchange = e => { settings.adblock = e.target.checked; saveSettings(); };
     $('#sData').onchange = e => { settings.datasaver = e.target.checked; saveSettings(); toast(settings.datasaver ? 'Data saver on — reload pages to apply' : 'Data saver off'); };
     $('#sBar').onchange = e => { settings.bookbar = e.target.checked; saveSettings(); };
@@ -540,20 +621,23 @@ function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('s
 let sessTimer;
 function saveSession() {
   clearTimeout(sessTimer);
-  sessTimer = setTimeout(() => store('session', { tabs: tabs.map(t => t.url), active: tabs.indexOf(active) }), 300);
+  sessTimer = setTimeout(() => store('session', { tabs: tabs.map(t => t.url), info: tabs.map(t => ({ title: t.title, fav: t.fav })), active: tabs.indexOf(active) }), 300);
 }
 
 /* ---------------- requests from the AI engine ---------------- */
 function wcIdOf(t) { try { return t.wv.getWebContentsId(); } catch { return null; } }
-function tabInfo(t) { return { id: t.id, wcId: wcIdOf(t), url: t.url, title: t.title, active: t === active, loading: t.loading }; }
+function tabInfo(t) { return { id: t.id, wcId: t.asleep ? null : wcIdOf(t), url: t.url, title: t.title, active: t === active, loading: t.loading, asleep: !!t.asleep, by: t.by || null, mine: !!t.mine, audible: (() => { try { return !t.asleep && t.wv.isCurrentlyAudible(); } catch { return false; } })() }; }
 async function waitWc(t, ms = 8000) { const end = Date.now() + ms; while (!wcIdOf(t) && Date.now() < end) await new Promise(r => setTimeout(r, 50)); return wcIdOf(t); }
 const AGENT_OPS = {
   list: () => tabs.map(tabInfo),
-  open: async ({ url, background }) => { const t = newTab(url ? resolve(url) : undefined, { background }); await waitWc(t); return tabInfo(t); },
+  open: async ({ url, background, by }) => { const t = newTab(url ? resolve(url) : undefined, { background }); if (by) t.by = by; await waitWc(t); return tabInfo(t); },
+  wake: async ({ id }) => { const t = tabs.find(x => x.id === id); if (!t) throw new Error('No such tab'); wakeTab(t); t.seen = Date.now(); await waitWc(t); return tabInfo(t); },
+  mark: ({ id, by }) => { const t = tabs.find(x => x.id === id); if (t) { t.by = by || null; renderTabs(); } return !!t; },
+  closeMany: ({ ids, why }) => { const gone = tabs.filter(t => ids.includes(t.id) && !t.mine && !(t === active && Date.now() - lastHuman < 60000)); gone.forEach(closeTab); if (gone.length && why) toast(why.replace('{n}', gone.length) + ' — Ctrl+Shift+T reopens'); return gone.map(t => t.id); },
   owner: ({ id, name, color }) => { const t = tabs.find(x => x.id === id); if (!t) return false; t.agent = name || null; t.agentColor = color; t.wv.classList.toggle('work', !!name); renderTabs(); paintTeam(); return true; },
-  follow: ({ id }) => { followAI(id); return true; },
+  follow: ({ id, done, show }) => { if (show) { followAI(id); const a = aiActing.get(id) || { n: 0, end: 0 }; a.end = Date.now(); aiActing.set(id, a); return true; } const a = aiActing.get(id) || { n: 0, end: 0 }; if (done) { a.n = Math.max(0, a.n - 1); a.end = Date.now(); } else { a.n++; followAI(id); } aiActing.set(id, a); return true; },
   peek: ({ id }) => { const t = tabs.find(x => x.id === id); if (!t) return false; t.wv.classList.add('work'); setTimeout(() => { if (!t.agent) t.wv.classList.remove('work'); }, 8000); return true; },
-  navigate: ({ id, url }) => { const t = tabs.find(x => x.id === id); if (!t) throw new Error('No such tab'); t.wv.loadURL(resolve(url)).catch(() => {}); t.url = resolve(url); if (t === active) updateToolbar(); return true; },
+  navigate: ({ id, url }) => { const t = tabs.find(x => x.id === id); if (!t) throw new Error('No such tab'); if (t.asleep) { t.url = resolve(url); wakeTab(t); return true; } t.wv.loadURL(resolve(url)).catch(() => {}); t.url = resolve(url); if (t === active) updateToolbar(); return true; },
   resolve: ({ url }) => resolve(url),
   activate: ({ id }) => { const t = tabs.find(x => x.id === id); if (!t) throw new Error('No such tab'); activate(t); return true; },
   close: ({ id }) => { const t = tabs.find(x => x.id === id); if (!t) throw new Error('No such tab'); closeTab(t); return true; },
@@ -563,7 +647,7 @@ const AGENT_OPS = {
     if (panelOpen === 'extensions') showPanel('extensions');
     if (!reload) return true;
     const pats = (matches || ['<all_urls>']).map(p => p === '<all_urls>' ? /^(https?|mini):/i : new RegExp('^' + String(p).replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$', 'i'));
-    tabs.forEach(t => { const u = display(t.url) && /mininet\/MiniNet\.html/.test(t.url) ? 'mini://' + (t.url.split('#')[1] || 'home') : t.url; if (!t.url.startsWith(START) && pats.some(r => r.test(u))) t.wv.reload(); });
+    tabs.forEach(t => { if (t.asleep) return; const u = display(t.url) && /mininet\/MiniNet\.html/.test(t.url) ? 'mini://' + (t.url.split('#')[1] || 'home') : t.url; if (!t.url.startsWith(START) && pats.some(r => r.test(u))) t.wv.reload(); });
     return true;
   }
 };
@@ -619,7 +703,9 @@ window.app.settings({ adblock: settings.adblock, datasaver: settings.datasaver }
 applySettings(); renderBookbar(); renderSide();
 const sess = load('session', null);
 if (settings.startup === 'restore' && sess && sess.tabs && sess.tabs.length) {
-  sess.tabs.forEach(u => newTab(u.startsWith('file:') && u.includes('start.html') ? startUrl() : u.startsWith('file:') && u.includes('mininet/MiniNet.html') ? MININET + '?embedded=1#' + (u.split('#')[1] || 'home.mini') : u, { background: true, after: false }));
-  activate(tabs[Math.max(0, Math.min(sess.active, tabs.length - 1))]);
+  // only the tab you were on loads now; the others wait asleep (with their titles) until you open them
+  const want = Math.max(0, Math.min(sess.active, sess.tabs.length - 1));
+  sess.tabs.forEach((u, i) => { const inf = (sess.info || [])[i] || {}; newTab(u.startsWith('file:') && u.includes('start.html') ? startUrl() : u.startsWith('file:') && u.includes('mininet/MiniNet.html') ? MININET + '?embedded=1#' + (u.split('#')[1] || 'home.mini') : u, { background: true, after: false, asleep: i !== want, title: inf.title && inf.title !== 'New tab' ? inf.title : siteName(u), fav: inf.fav || null }); });
+  activate(tabs[want]);
 } else newTab(homeUrl() === startUrl() ? startUrl() : homeUrl());
 setInterval(updateToolbar, 1000);

@@ -29,6 +29,9 @@ contextBridge.exposeInMainWorld('app', {
   agentInstructions: () => ipcRenderer.invoke('agent-instructions'),
   mcpConfigs: () => ipcRenderer.invoke('mcp-configs'),
   connectClaudeDesktop: () => ipcRenderer.invoke('connect-claude-desktop'),
+  aiApps: (op, id) => ipcRenderer.invoke('ai-apps', op, id),
+  voiceTargets: () => ipcRenderer.invoke('voice-targets'),
+  voiceSend: (a) => ipcRenderer.invoke('voice-send', a),
   tunnel: (op, opts) => ipcRenderer.invoke('tunnel', op, opts),
   missions: (op, id) => ipcRenderer.invoke('missions', { op, id }),
   // extensions
