@@ -3,6 +3,8 @@
 // conversation when it asks to be woken, the wake-up goes only there (never a website or a new chat), busy apps and
 // owner drafts are waited out, failures are reported, the AI's answer is recorded, and website chats are not used.
 const path = require('path'); process.chdir(__dirname);
+// never the real Codex / Claude Code programs in tests (the stand-in thread ids may be real conversations)
+process.env.MININET_CODEX = 'none-in-tests'; process.env.MININET_CLAUDE = 'none-in-tests';
 const fs = require('fs'), http = require('http');
 const { app } = require('electron'); app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('no-proxy-server');
@@ -185,6 +187,60 @@ app.whenReady().then(async () => {
     wakeScript = [];
     const rs = sent.find(x => x.home.id === 'restart-test');
     ok('restart: a mission running when MiniNet closed carries on, and its AI is woken in its own conversation', rs && rs.text.includes('your mission #20261202-aaaaaa'), JSON.stringify(sent.map(x => x.home.id)));
+
+    // ---- away mode: waking without the app window (Codex's own command line resumes the same thread) ----
+    if (process.platform !== 'win32') {   // the stand-in Codex is a script; on Windows the real Codex is tested live
+    console.log('— away mode / background wake');
+    const os = require('os'), FK = path.join(os.tmpdir(), 'mn-fake-codex'); fs.mkdirSync(FK, { recursive: true });
+    const fakeLog = path.join(FK, 'calls.jsonl'), fakeMode = path.join(FK, 'mode');
+    fs.writeFileSync(path.join(FK, 'codex'), `#!/usr/bin/env node
+const fs = require('fs'); let input = ''; process.stdin.on('data', d => input += d); process.stdin.on('end', () => {
+  fs.appendFileSync(${JSON.stringify(fakeLog)}, JSON.stringify({ args: process.argv.slice(2), input, cwd: process.cwd() }) + '\\n');
+  const mode = (() => { try { return fs.readFileSync(${JSON.stringify(fakeMode)}, 'utf8').trim(); } catch { return 'ok'; } })();
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: process.argv[4] }));
+  setTimeout(() => {
+    if (mode === 'network') { process.stderr.write('ERROR: stream disconnected before completion: error sending request for url\\n'); process.exit(1); }
+    console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Background answer: carried on with the job' } }));
+    console.log(JSON.stringify({ type: 'turn.completed', usage: {} })); process.exit(0);
+  }, 2500);
+}); `, { mode: 0o755 });
+    process.env.MININET_CODEX = path.join(FK, 'codex'); fs.writeFileSync(fakeMode, 'ok'); fs.rmSync(fakeLog, { force: true });
+    const calls = () => { try { return fs.readFileSync(fakeLog, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; } };
+    agent.setAway(true);
+    const sentB0 = sent.length;
+    let r1 = await call('wake_me', { seconds: 1, then: 'away test one: check the upload' }, 'Codex');
+    const a1 = byId(r1.data && r1.data.watching);
+    const d1 = await until(async () => a1 && a1.answer === 'answered' && a1, 30000);
+    ok('away mode: Codex is woken in the background (its own thread, no window)', d1 && /in the background/.test(d1.how) && sent.length === sentB0, a1 && JSON.stringify({ how: a1.how, status: a1.status, err: a1.lastError }));
+    const c1 = calls()[0] || {};
+    ok('…by resuming exactly its thread, with the wake-up on standard input (no shell)', JSON.stringify(c1.args) === JSON.stringify(['exec', 'resume', '01a1985f-6af0-7a23-8a1a-46eb00b9d37b', '-', '--skip-git-repo-check', '--json']) && String(c1.input).includes('away test one') && String(c1.input).includes('MiniNet wake-up #' + a1.id), JSON.stringify(c1));
+    ok('…and its answer is recorded', d1 && /Background answer/.test(d1.reply), d1 && d1.reply);
+    ok('the away status shows the wake-ups', Array.isArray(agent.awayStatus().recent) && agent.awayStatus().recent.some(w => w.id === a1.id));
+
+    // window way fails (wrong thread showing) while the owner is here: Codex is still reached in the background
+    agent.setAway(false); wakeScript = ['wrong_conversation'];
+    r1 = await call('wake_me', { seconds: 1, then: 'away test two: fallback' }, 'Codex');
+    const a2 = byId(r1.data && r1.data.watching);
+    ok('window way failed → Codex resumed in the background instead', !!(await until(async () => a2 && a2.status === 'woke' && /window did not work/.test(a2.how || '') && a2, 30000)), a2 && JSON.stringify({ how: a2.how, status: a2.status, err: a2.lastError }));
+    wakeScript = [];
+
+    // no internet: the background turn fails → the same wake-up is tried again later, not lost
+    agent.setAway(true); fs.writeFileSync(fakeMode, 'network');
+    r1 = await call('wake_me', { seconds: 1, then: 'away test three: network' }, 'Codex');
+    const a3 = byId(r1.data && r1.data.watching);
+    ok('no internet: the wake-up waits and is tried again (not lost)', !!(await until(async () => a3 && a3.status === 'retry' && a3.waitingOn === 'network' && a3, 30000)), a3 && JSON.stringify({ status: a3.status, w: a3.waitingOn, err: a3.lastError }));
+    fs.writeFileSync(fakeMode, 'ok'); if (a3) a3.retryAt = Date.now();
+    ok('…and goes through once the internet is back', !!(await until(async () => a3 && a3.answer === 'answered' && a3, 30000)), a3 && JSON.stringify({ status: a3.status, err: a3.lastError, answer: a3.answer }));
+
+    // a locked screen: Claude Desktop can only be reached through its window → it waits, nothing is typed anywhere
+    agent.setAway(false); process.env.MININET_TEST_LOCKED = '1';
+    const before4 = sent.length;
+    r1 = await call('wake_me', { seconds: 1, then: 'away test four: locked' }, 'Claude');
+    const a4 = byId(r1.data && r1.data.watching);
+    ok('locked screen: Claude Desktop waits for the unlock (nothing sent)', !!(await until(async () => a4 && a4.status === 'retry' && a4.waitingOn === 'locked' && a4, 20000)) && sent.length === before4, a4 && JSON.stringify({ status: a4.status, w: a4.waitingOn }));
+    process.env.MININET_TEST_LOCKED = '0'; if (a4) a4.retryAt = Date.now();
+    ok('…and is woken in its window once unlocked', !!(await until(async () => a4 && a4.status === 'woke' && sent.length > before4 && a4, 20000)));
+    }
     const keep = agent._wake._test;
     ok('helpers are still restarted, Orbit still written to', keep.channelFor('Orbit · Helper 2').kind === 'helper' && keep.channelFor('Orbit').kind === 'orbit');
   } catch (e) { console.log('ERROR', e.stack); fail++; }

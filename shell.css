@@ -355,3 +355,10 @@ textarea.inp{font:12px Consolas,monospace;min-height:120px;resize:vertical;user-
 #voicePop .vopts label{display:flex;align-items:center;gap:5px}
 #voicePop .vact{display:flex;justify-content:space-between;gap:8px}
 #voicePop .vact .sun{flex:1}
+
+.cxaway{margin:10px 0 4px;padding:12px 14px;border-radius:14px;border:1px solid var(--line,#2a2f3a);background:rgba(120,120,255,.05)}
+.cxaway.live{border-color:#6d6cff66;background:linear-gradient(135deg,rgba(109,108,255,.14),rgba(40,40,90,.06))}
+.cxaway .cxawh{display:block;opacity:.75;margin-top:6px;line-height:1.4}
+.cxaway .cxbat{display:flex;gap:6px;align-items:center;margin-top:8px;font-size:12px}
+.cxaway .cxwl{margin-top:8px;border-top:1px solid var(--line,#2a2f3a);padding-top:6px}
+.cxaway .cxw{font-size:12px;padding:3px 0}.cxaway .cxw small{opacity:.7}

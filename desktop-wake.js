@@ -18,7 +18,7 @@ const os = require('os');
 const { spawn } = require('child_process');
 
 const isWin = process.platform === 'win32';
-const LABEL = { claude: 'Claude Desktop', codex: 'Codex Desktop' };
+const LABEL = { claude: 'Claude Desktop', codex: 'Codex Desktop', 'claude-code': 'Claude Code' };
 const SOFT = new Set(['busy', 'owner_draft', 'not_open', 'timeout']);   // try again later without counting a failed try
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const alnum = s => String(s || '').replace(/[^A-Za-z0-9]/g, '');
@@ -106,9 +106,10 @@ function lastAgentMessage(file) {
 function codexHome(id) { id = String(id).toLowerCase(); return { app: 'codex', id, link: 'codex://threads/' + id, title: threadTitle(id) }; }
 
 /* ---------- which conversation is this AI in? ---------- */
-function appFor(who) { return /codex/i.test(who) ? 'codex' : /claude/i.test(who) ? 'claude' : null; }
+function appFor(who) { return /codex/i.test(who) ? 'codex' : /claude[ _-]?code/i.test(who) ? 'claude-code' : /claude/i.test(who) ? 'claude' : null; }
 // key = text of the call being made right now (the wake_me "then", or the mission goal); tool = how the app shows that call
 async function find(app, link, key, tool = /wake[ _]?me/i) {
+  if (app === 'claude-code') return require('./headless-wake').findClaudeCode(key, String(tool.source).includes('mission') ? 'mission_start' : 'wake_me');
   if (link) {
     const h = app === 'codex' ? (String(link).match(CODEX_LINK) && codexHome(String(link).match(CODEX_LINK)[1])) : claudeHome(link);
     if (!h) throw new Error(app === 'codex' ? 'chat_url must be your Codex Desktop thread link: codex://threads/<thread id>' : 'chat_url must be your Claude Desktop conversation link: claude://claude.ai/chat/<id> (or https://claude.ai/chat/<id>)');

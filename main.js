@@ -58,7 +58,7 @@ function copyDataDir(src, dst) {
 // catch and log anything that goes wrong from the very first line (even while loading the rest of MiniNet)
 process.on('uncaughtException', e => startLog('ERROR ' + (e && e.stack || e)));
 process.on('unhandledRejection', e => startLog('ERROR (promise) ' + (e && e.stack || e)));
-const FROM_LOGIN = process.argv.includes('--from-login');
+const FROM_LOGIN = process.argv.includes('--from-login') || process.argv.includes('--from-watchdog');
 startLog('launch' + (FROM_LOGIN ? ' (Windows sign-in)' : '') + ' pid ' + process.pid + ' data ' + (DATA.dir || 'AppData'));
 for (const n of DATA.notes) startLog(n);
 const agent = require('./agent');
@@ -85,11 +85,12 @@ function isAd(url) {
 if (!app.requestSingleInstanceLock()) { startLog('MiniNet is already running — this copy closes and shows that one'); app.quit(); }
 app.on('will-quit', () => startLog('quitting'));
 app.on('child-process-gone', (e, d) => { if (d.reason !== 'clean-exit') startLog('helper process stopped: ' + d.type + ' ' + d.reason + (d.exitCode ? ' ' + d.exitCode : '')); });
-app.on('render-process-gone', (e, wc, d) => { let u = ''; try { u = new URL(wc.getURL()).hostname; } catch {} startLog('page stopped: ' + d.reason + ' ' + u); });
+app.on('render-process-gone', (e, wc, d) => { let u = ''; try { u = new URL(wc.getURL()).hostname; } catch {} startLog('page stopped: ' + d.reason + ' ' + u);
+  if (win && !win.isDestroyed() && wc === win.webContents && d.reason !== 'clean-exit') setTimeout(() => { try { startLog('reloading MiniNet\'s window'); win.webContents.reload(); } catch {} }, 1500); });
 app.on('second-instance', (e, argv) => {
   if (argv.includes('--codex')) { openCodexWindow(); return; }   // the "MiniNet Codex" desktop icon
   if (!win) return;
-  if (argv.includes('--from-login')) return;   // Windows sign-in while MiniNet already runs: nothing to show
+  if (argv.includes('--from-login') || argv.includes('--from-watchdog')) return;   // Windows sign-in while MiniNet already runs: nothing to show
   if (!win.isVisible()) win.show();
   if (win.isMinimized()) win.restore();
   win.focus();
@@ -194,7 +195,10 @@ function setupSession() {
     });
   } catch (e) { startLog('ERROR file guard ' + e.message); }
 
+  // background requests each tab is still waiting on (so "page settled" and clicks wait for a form's answer)
+  try { require('./net-watch').install(ses); } catch (e) { startLog('ERROR net watch ' + e.message); }
   ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (d, cb) => {
+    if (d.resourceType === 'xhr') require('./net-watch').start(d);
     if (state.adblock && d.resourceType !== 'mainFrame' && isAd(d.url)) {
       win && win.webContents.send('blocked', 'ad'); return cb({ cancel: true });
     }
@@ -792,14 +796,53 @@ function relayStart(conf) {
   agent.onConfigSaved(() => { const p = tunnel.proc; if (p && p.relay) p.relay.refresh(); }, 'relay');
   r.start();
 }
-// Keep the laptop from sleeping while the link is on and it is plugged in (on battery it may sleep as usual).
-// Closing the lid still follows Windows' own lid setting.
-const awake = { id: null };
+// Keep the laptop from sleeping while the link is on and it is plugged in (on battery it may sleep as usual), and in
+// away mode while an AI has work going (a mission, a wake-up, a background turn) — on battery too only if the owner
+// allowed it. The display may still turn off. Closing the lid still follows Windows' own lid setting.
+const awake = { id: null, why: '' };
+function awayHasWork() { try { const st = agent.awayStatus(); return st.missions.length > 0 || st.waiting > 0 || st.background.length > 0; } catch { return false; } }
 function keepAwake() {
-  const want = tunnelConf().on && !!tunnel.proc && !powerMonitor.isOnBatteryPower();
-  if (want && awake.id == null) { awake.id = powerSaveBlocker.start('prevent-app-suspension'); tunnelLog('keeping the laptop awake (link on, plugged in)'); }
+  const ac = !powerMonitor.isOnBatteryPower();
+  const link = tunnelConf().on && !!tunnel.proc && ac;
+  const work = away.on && (ac || away.battery) && awayHasWork();
+  const want = link || work, why = link ? 'link on, plugged in' : 'away mode: an AI is working';
+  if (want && awake.id == null) { awake.id = powerSaveBlocker.start('prevent-app-suspension'); awake.why = why; tunnelLog('keeping the laptop awake (' + why + ')'); }
   if (!want && awake.id != null) { try { powerSaveBlocker.stop(awake.id); } catch {} awake.id = null; tunnelLog('laptop may sleep again'); }
 }
+/* ---------- away mode: MiniNet keeps the AIs working while the owner is away ---------- */
+const away = { on: false, battery: false, loginWas: null };
+let watchdogProc = null;
+const awayFile = () => path.join(app.getPath('userData'), 'away.json');
+function loadAway() { try { Object.assign(away, JSON.parse(fs.readFileSync(awayFile(), 'utf8'))); } catch {} agent.setAway(away.on); }
+function saveAway(extra = {}) { try { fs.writeFileSync(awayFile(), JSON.stringify({ ...away, ...extra })); } catch {} }
+function startWatchdog() {
+  if (watchdogProc || !away.on || !app.isPackaged) return;
+  try {
+    const src = path.join(__dirname, 'watchdog.js'), out = path.join(app.getPath('userData'), 'watchdog.js');
+    fs.writeFileSync(out, fs.readFileSync(src));
+    watchdogProc = spawn(process.execPath, [out, String(process.pid), process.execPath, awayFile()], { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+    watchdogProc.unref(); startLog('away mode: watchdog started');
+  } catch (e) { startLog('ERROR watchdog ' + e.message); }
+}
+function stopWatchdog() { if (watchdogProc) { try { watchdogProc.kill(); } catch {} watchdogProc = null; } }
+function setAway(o = {}) {
+  if (o.battery !== undefined) away.battery = !!o.battery;
+  if (o.on !== undefined && !!o.on !== away.on) {
+    away.on = !!o.on;
+    if (away.on) { away.loginWas = loginItem(); loginItem(true); startWatchdog(); }
+    else { stopWatchdog(); if (away.loginWas === false && !tunnelConf().on) loginItem(false); }
+    startLog('away mode ' + (away.on ? 'on' : 'off'));
+  }
+  saveAway(); agent.setAway(away.on); keepAwake();
+  return awayState();
+}
+function awayState() { let st = {}; try { st = agent.awayStatus(); } catch {} return { on: away.on, battery: away.battery, startsWithWindows: loginItem(), keepingAwake: awake.id != null ? awake.why : null, onBattery: powerMonitor.isOnBatteryPower(), ...st }; }
+app.on('before-quit', () => { if (away.on) saveAway({ cleanQuitAt: Date.now() }); stopWatchdog(); });
+ipcMain.handle('away', async (e, op, opts) => {
+  if (e.sender !== (win && win.webContents)) throw new Error('Not allowed');
+  if (op === 'set') return setAway(opts || {});
+  return awayState();
+});
 function loginItem(on) {
   if (process.platform !== 'win32' && process.platform !== 'darwin') return false;
   if (on !== undefined && app.isPackaged) app.setLoginItemSettings({ openAtLogin: !!on, args: ['--from-login'] });
@@ -1467,5 +1510,7 @@ app.whenReady().then(async () => {
   powerMonitor.on('resume', () => { tunnelLog('woke from sleep'); const p = tunnel.proc; if (p && p.relay) p.relay.kick(); });
   powerMonitor.on('unlock-screen', () => { const p = tunnel.proc; if (p && p.relay) p.relay.kick(); });
   powerMonitor.on('on-ac', keepAwake); powerMonitor.on('on-battery', keepAwake);
+  try { loadAway(); if (away.on) { if (!loginItem()) loginItem(true); startWatchdog(); startLog('away mode is on' + (process.argv.includes('--from-watchdog') ? ' (started again by the watchdog)' : '')); } } catch (e) { startLog('ERROR away ' + e.message); }
+  setInterval(keepAwake, 60000); keepAwake();
 });
 app.on('window-all-closed', () => app.quit());

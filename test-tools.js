@@ -51,9 +51,10 @@ const PAGES = {
       c.addEventListener('dragover',e=>e.preventDefault());c.addEventListener('drop',e=>{e.preventDefault();if(src&&src!==c&&e.dataTransfer.getData('text/plain')===src.id){const t=src.innerHTML;src.innerHTML=c.innerHTML;c.innerHTML=t;}});}
       const bx=document.getElementById('box');let d=null;bx.addEventListener('mousedown',e=>{d={x:e.clientX-bx.offsetLeft,y:e.clientY-bx.offsetTop};});
       addEventListener('mousemove',e=>{if(d){bx.style.left=(e.clientX-d.x)+'px';bx.style.top=(e.clientY-d.y)+'px';}});addEventListener('mouseup',()=>d=null);</script>`,
+  '/spa.html': `<!doctype html><title>spa</title><div id=app><h2>Sign up</h2><input id=em value="a@b.c"><button id=go onclick="document.getElementById('go').textContent='…';fetch('/slow-api').then(r=>r.text()).then(t=>{document.getElementById('app').innerHTML='<h2>Enter the confirmation code</h2><input id=code placeholder=Code>';})">Submit</button></div>`,
   '/canvas.html': `<!doctype html><title>canvas</title><canvas id=c width=600 height=200></canvas><script>const g=document.getElementById('c').getContext('2d');g.font='30px sans-serif';g.fillText('Export video',40,80);</script>`
 };
-const srv = http.createServer((req, res) => { const b = PAGES[req.url.split('?')[0]]; res.writeHead(b ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(b || 'nf'); }).listen(8899, '127.0.0.1');
+const srv = http.createServer((req, res) => { if (req.url.startsWith('/slow-api')) return setTimeout(() => { res.writeHead(200); res.end('ok'); }, 2500); const b = PAGES[req.url.split('?')[0]]; res.writeHead(b ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(b || 'nf'); }).listen(8899, '127.0.0.1');
 const U = p => 'http://127.0.0.1:8899' + p;
 
 let TAB = null, sid = null;
@@ -103,6 +104,16 @@ app.whenReady().then(async () => {
     const b0 = await pageJs(`return document.getElementById('box').offsetLeft`);
     r = await call('drag', { selector: '#box', dx: 120, dy: 0 });
     ok('a mouse-made drag (a box that follows the mouse) still moves with the real mouse', +(await pageJs(`return document.getElementById('box').offsetLeft`)) - +b0 >= 100 && !/drag-and-drop events/.test(r.t), r.t);
+
+    console.log('— a form sent with fetch (like Instagram Submit): the next look shows the new screen');
+    await call('navigate', { url: U('/spa.html') });
+    r = await call('click', { selector: '#go' });
+    const after = (await call('snapshot', {})).t;
+    ok('right after the click, the snapshot shows the NEW screen (the AI waited for the site\'s answer)', /confirmation code/.test(after) && !/Sign up/.test(after), after.slice(0, 300));
+    await call('navigate', { url: U('/spa.html') });
+    await pageJs(`document.getElementById('go').click(); return 1`);
+    r = await call('wait_for', { settled: true, timeout: 15000 });
+    ok('"page settled" waits for a request still waiting for its answer', /confirmation code/.test(await pageJs(`return document.body.innerText`)), r.t);
 
     console.log('— wait_for');
     await call('navigate', { url: U('/wait.html') });

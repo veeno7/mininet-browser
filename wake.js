@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const desk = require('./desktop-wake');
+const headless = require('./headless-wake');
 
 const PAGE_CONDS = ['text', 'gone', 'url_contains', 'title_contains', 'selector', 'done_loading', 'changes'];
 const ALL_CONDS = [...PAGE_CONDS, 'download', 'whatsapp_from', 'email_from', 'seconds', 'minutes', 'at'];
@@ -40,7 +41,7 @@ const ago = ms => ms < 90e3 ? Math.round(ms / 1000) + ' seconds' : ms < 5400e3 ?
 
 function install(TOOLS, x) {
   const { notify = () => {}, audit = () => {}, downloadsDir, events, eventSeq, startHelper, helperInfo, orbitWake,
-    missions = () => [], activity = () => ({ busy: 0, last: 0 }), paused = () => false, watchEvents = () => {}, callTool = null } = x;
+    missions = () => [], activity = () => ({ busy: 0, last: 0 }), paused = () => false, watchEvents = () => {}, callTool = null, away = () => false } = x;
   const continued = new Map();   // mission id -> { n, last }
   let dir = '', watches = [], seq = 0, homes = {}, busy = false, timer = null;
   const file = () => path.join(dir, 'wakeups.json');
@@ -60,7 +61,8 @@ function install(TOOLS, x) {
     return { kind: 'inbox' };
   }
   function describeChannel(c) {
-    return c.kind === 'desktop' ? `by opening your conversation "${c.home.title || c.home.id}" in the ${desk.LABEL[c.home.app]} app on this computer and writing the wake-up there (never a website or a new conversation)`
+    if (c.kind === 'desktop' && c.home.app === 'claude-code') return `by resuming your Claude Code session ${c.home.id} in the background (no window needed)`;
+    return c.kind === 'desktop' ? `by opening your conversation "${c.home.title || c.home.id}" in the ${desk.LABEL[c.home.app]} app on this computer and writing the wake-up there (never a website or a new conversation)${c.home.app === 'codex' ? '; when the screen is locked or the owner is away, Codex resumes that same thread in the background instead' : ''}`
       : c.kind === 'helper' ? 'by starting you again as a MiniNet helper with the same brain' : c.kind === 'orbit' ? 'by writing in the Orbit chat'
       : 'MiniNet cannot reach you by itself: it keeps the wake-up in wake_list and tells the owner';
   }
@@ -144,8 +146,19 @@ function install(TOOLS, x) {
   async function deliver(w) {
     const msg = w.message, c = w.channel;
     if (c.kind === 'desktop') {
-      const r = await desk.wake(c.home, msg, marker(w));
-      const where = `${desk.LABEL[c.home.app]} conversation "${r.title || c.home.title || c.home.id}"`;
+      const h = c.home, bg = headless.can(h);
+      const locked = await headless.screenLocked().catch(() => false);
+      if (h.app === 'claude-code' || (bg && (away() || locked))) return deliverHeadless(w, locked ? 'the screen is locked' : h.app === 'claude-code' ? null : 'away mode is on');
+      if (locked) throw Object.assign(new Error(`the screen is locked, so the ${desk.LABEL[h.app]} window cannot be used — MiniNet tries again when it is unlocked`), { code: 'locked', soft: true });
+      let r;
+      try { r = await desk.wake(h, msg, marker(w)); }
+      catch (e) {
+        // the window way did not work (app would not open, wrong thread showing, helper stuck…): Codex can still be
+        // resumed by its id in the background. Not when the AI is busy there or the owner is typing in it.
+        if (bg && !['busy', 'owner_draft'].includes(e.code)) return deliverHeadless(w, 'the app window did not work: ' + e.message);
+        throw e;
+      }
+      const where = `${desk.LABEL[h.app]} conversation "${r.title || h.title || h.id}"`;
       watchAnswer(w, r);
       return r.already ? `the wake-up was already in the ${where} (sent before MiniNet restarted)` : `opened the ${where} in the app and sent the wake-up there`;
     }
@@ -156,6 +169,30 @@ function install(TOOLS, x) {
       return 'started ' + r.started + (w.helperBrain ? ' (' + w.helperBrain.provider + (w.helperBrain.model ? ':' + w.helperBrain.model : '') + ')' : '');
     }
     throw new Error('no way to reach this AI');
+  }
+  // no window: the AI's own command line resumes the same conversation; its answer arrives when the turn ends
+  async function deliverHeadless(w, why) {
+    const h = w.channel.home;
+    let r;
+    try { r = await headless.wake(h, w.message, { onStart: () => { w.startedAt = Date.now(); save(); }, onDone: res => headlessDone(w, res) }); }
+    catch (e) { if (e.network) e.retryMs = 120e3; throw e; }
+    w.answer = 'waiting'; w.headless = true; save();
+    if (r.done) setTimeout(() => headlessDone(w, r.done), 0);
+    return `resumed the ${desk.LABEL[h.app]} conversation "${h.title || h.id}" in the background${why ? ' (' + why + ')' : ''}`;
+  }
+  function headlessDone(w, res) {
+    if (!res.ok && res.network && Date.now() < w.t + (w.maxHours + 2) * 3600e3) {
+      // the AI's service could not be reached (no data, a drop, overloaded): the same wake-up is sent again later
+      w.status = 'retry'; w.retryAt = Date.now() + 120e3; w.waitingOn = 'network'; w.lastError = res.reply; w.answer = 'unknown'; save();
+      audit('wake', 'network', `#${w.id} ${w.by}: ${clipText(res.reply, 200)} — trying again in 2 minutes`);
+      return;
+    }
+    const act = activity(w.by);
+    w.answer = res.ok ? 'answered' : 'unknown'; w.reply = String(res.reply || '').slice(0, 3000); w.answeredAt = Date.now();
+    if (act.last > (w.wokeAt || 0)) w.usedMiniNetAgain = new Date(act.last).toISOString();
+    save();
+    audit('wake', res.ok ? 'answered' : 'no-answer', `#${w.id} ${w.by}: ${w.reply.slice(0, 300)}`);
+    notify({ type: 'wake', text: res.ok ? `${w.by} worked in the background and answered: ${w.reply.slice(0, 140)}` : `${w.by}: ${w.reply.slice(0, 140)}` });
   }
   // after a desktop app was woken: note when the AI starts, whether it uses MiniNet again, and what it answered
   function watchAnswer(w, sent) {
@@ -188,8 +225,8 @@ function install(TOOLS, x) {
       w.lastError = e.message;
       if (e.soft && Date.now() < w.t + (w.maxHours + 2) * 3600e3) {
         // not a failure: the app is busy, the owner is writing in its message box, or it is still starting — try again soon
-        w.status = 'retry'; w.retryAt = Date.now() + SOFT_RETRY_MS;
-        if (w.waitingOn !== e.code) { w.waitingOn = e.code; if (e.code === 'owner_draft') notify({ type: 'wake', text: `Waiting to wake ${w.by}: you have an unsent draft in its message box` }); }
+        w.status = 'retry'; w.retryAt = Date.now() + (e.retryMs || SOFT_RETRY_MS);
+        if (w.waitingOn !== e.code) { w.waitingOn = e.code; if (e.code === 'owner_draft') notify({ type: 'wake', text: `Waiting to wake ${w.by}: you have an unsent draft in its message box` }); if (e.code === 'locked') notify({ type: 'wake', text: `Waiting to wake ${w.by}: the screen is locked and ${w.by} can only be woken through its window` }); if (e.code === 'network') notify({ type: 'wake', text: `Waiting to wake ${w.by}: its service cannot be reached (no internet?) — trying again every 2 minutes` }); }
         save(); return;
       }
       w.tries = (w.tries || 0) + 1;
@@ -314,7 +351,9 @@ function install(TOOLS, x) {
       const after = m.nudgeAfter ? m.nudgeAfter * 1000 : onDesk ? DESK_CONTINUE_AFTER : CONTINUE_AFTER;
       if (act.busy || quiet < after) continue;                                                              // working, or waiting for the owner inside a tool
       if (watches.some(w => w.by === m.client && ['watching', 'working', 'waking', 'retry'].includes(w.status))) continue;   // resting on purpose (wake_me / a job MiniNet is doing for it), or being woken
+      if (headless.isRunning(channel.home)) continue;                                                       // a background turn is working right now
       const c = continued.get(m.id) || { n: 0, last: 0 };
+      if (c.n && Math.max(act.last, m.lastStepAt || 0) > c.last) { c.n = 0; c.told = false; }           // the last nudge worked: "in a row" starts again
       if (c.n >= MAX_CONTINUES) { if (!c.told) { c.told = true; continued.set(m.id, c); notify({ type: 'wake', text: `${m.client}'s mission "${m.goal.slice(0, 60)}" stalled after ${MAX_CONTINUES} wake-ups — it needs you` }); } continue; }
       if (Date.now() - c.last < Math.max(after, onDesk ? 60e3 : CONTINUE_GAP)) continue;
       if (channel.kind === 'inbox') continue;
@@ -418,6 +457,7 @@ function install(TOOLS, x) {
     describeReach: who => 'MiniNet will wake you ' + describeChannel(channelFor(who)),
     describeHome: home => describeChannel({ kind: 'desktop', home }),
     cancel: id => TOOLS.wake_cancel.run({ wake_up: id }, 'owner'),
+    status: () => ({ waiting: watches.filter(w => ['watching', 'working', 'retry', 'waking'].includes(w.status)).length, background: headless.running(), recent: watches.slice(-8).reverse().map(w => ({ id: w.id, by: w.by, status: w.status, happened: w.happened || null, how: w.how || null, answer: w.answer || null, reply: w.reply ? w.reply.slice(0, 200) : null, at: w.wokeAt || w.firedAt || w.t })) }),
     _test: { tick, watches: () => watches, channelFor, message, continued, homes: () => homes }
   };
 }

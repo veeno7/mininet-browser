@@ -5,6 +5,7 @@
 // Page-side code is written as plain functions and sent with Function.prototype.toString, so it is
 // easy to read and test.
 'use strict';
+const netWatch = require('./net-watch');
 
 /* ---------------- page-side helpers (run inside the web page) ---------------- */
 function pagePrelude() {
@@ -331,7 +332,8 @@ function install(TOOLS, h) {
           [r] = await probeAll({ spinner: true });
           if (r) { if (r.resources !== last) { last = r.resources; quietSince = Date.now(); } spin = r.spinner || []; }
           const quiet = Date.now() - quietSince;
-          if (r && r.ready !== 'loading' && !spin.length && (quiet > 800 && r.ready === 'complete' && !wc.isLoading() || quiet > 2000)) return text({ settled: true, url: displayUrl(wc.getURL()) });
+          const waiting = netWatch.busy(wc.id);   // a form sent with fetch / XHR is still waiting for its answer
+          if (r && r.ready !== 'loading' && !spin.length && !waiting && Date.now() - netWatch.lastStart(wc.id) > 500 && (quiet > 800 && r.ready === 'complete' && !wc.isLoading() || quiet > 2000)) return text({ settled: true, url: displayUrl(wc.getURL()) });
           await sleep(200);
         }
         throw new Error('Timed out: the page is still busy' + (spin.length ? ' — a loading indicator is still showing (' + spin.join(', ') + ')' : r && r.ready === 'loading' ? ' — it is still being built' : ' — it keeps fetching new things'));

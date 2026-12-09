@@ -602,6 +602,7 @@ async function renderAgents(body) {
   const apps = await window.app.aiApps('status').catch(() => []);
   const found = apps.filter(a => a.installed || a.connected), others = apps.filter(a => !a.installed && !a.connected);
   const nConn = apps.filter(a => a.connected).length;
+  const aw = await window.app.away('get').catch(() => null);
   const row = a => `<div class="cxr${a.connected ? ' on' : ''}">${aiIcon(a.id)}<div class="cxt"><b>${esc(a.name)}</b><small>${a.connected ? '<span class="ok">● Connected</span>' : esc(a.line)}</small></div>
     ${a.connected ? `<button class="btn sm" data-ai-rm="${a.id}" title="Remove MiniNet from ${esc(a.name)}">Remove</button>` : `<button class="btn sm sun" data-ai-add="${a.id}">Connect</button>`}</div>`;
   body.innerHTML = `
@@ -610,6 +611,7 @@ async function renderAgents(body) {
       <div class="cxseg"><button data-mode="ask" class="${c.mode !== 'auto' ? 'on' : ''}">Ask me first</button><button data-mode="auto" class="${c.mode === 'auto' ? 'on' : ''}">Let them work</button></div>
       ${c.enabled ? `<button class="btn wide" id="cxPause">${c.paused ? '▶ Resume AI' : '⏸ Pause all AI'}</button>` : ''}
     </div>
+    ${aw ? awayCard(aw) : ''}
     <div class="cxh">Your AI apps <small>${found.length ? 'found on this computer' : 'none found yet'}</small></div>
     <div class="cxl">${found.map(row).join('') || '<small class="cxnone">No AI apps found. Install one of the apps below, or use MiniNet\'s own AI, Orbit.</small>'}</div>
     ${others.length ? `<details class="cxmore"><summary>More apps (${others.length})</summary><div class="cxl">${others.map(row).join('')}</div></details>` : ''}
@@ -623,6 +625,8 @@ async function renderAgents(body) {
   $('#cxOn').onchange = async e => { await window.app.agentConfig({ enabled: e.target.checked }); setTimeout(() => showPanel('agents'), 300); };
   body.querySelectorAll('.cxseg [data-mode]').forEach(b => b.onclick = async () => { await window.app.agentConfig({ mode: b.dataset.mode }); toast(b.dataset.mode === 'auto' ? 'Connected AIs can work straight away' : 'AIs will ask you once before they start'); showPanel('agents'); });
   if ($('#cxPause')) $('#cxPause').onclick = () => { window.app.agentPause(!c.paused); setTimeout(() => showPanel('agents'), 300); };
+  if ($('#cxAway')) $('#cxAway').onchange = async e => { const r = await window.app.away('set', { on: e.target.checked }); toast(r.on ? 'Away mode on — your AIs keep working while you are gone' : 'Away mode off'); showPanel('agents'); };
+  if ($('#cxAwayBat')) $('#cxAwayBat').onchange = async e => { await window.app.away('set', { battery: e.target.checked }); showPanel('agents'); };
   const act = async (id, op) => {
     const a = apps.find(x => x.id === id);
     if (op === 'remove' && !confirm(`Remove MiniNet Browser from ${a.name}? It will no longer be able to use this browser.`)) return;
@@ -637,6 +641,22 @@ async function renderAgents(body) {
   $('#cxWeb').onclick = () => { adv.open = true; setTimeout(() => { const t = document.getElementById('tunBox'); if (t) t.scrollIntoView({ block: 'center', behavior: 'smooth' }); }, 250); };
   $('#cxOrbit').onclick = () => showPanel('orbit');
   $('#cxCopy').onclick = async () => { const m = await window.app.mcpConfigs(); window.app.copy(`MiniNet Browser — AI connection\nMCP (HTTP): ${m.http.url}\nHeader: Authorization: Bearer ${m.http.token}\n\nMCP (stdio):\n${JSON.stringify(m.stdio, null, 2)}\n\nPlain HTTP: ${m.curl}`); toast('Copied the connection details — keep them private'); };
+}
+function awayCard(a) {
+  const ago = t => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'just now' : m < 90 ? m + ' min ago' : Math.round(m / 60) + ' h ago'; };
+  const bits = [];
+  if (a.missions && a.missions.length) bits.push(a.missions.length + ' mission' + (a.missions.length > 1 ? 's' : '') + ' running');
+  if (a.waiting) bits.push(a.waiting + ' wake-up' + (a.waiting > 1 ? 's' : '') + ' waiting');
+  if (a.background && a.background.length) bits.push('an AI is working in the background');
+  if (a.keepingAwake) bits.push('keeping the laptop awake');
+  const line = !a.on ? 'Off — your AIs stop when you leave the screen' : bits.length ? bits.join(' · ') : 'On — nothing running right now';
+  const recent = (a.recent || []).filter(w => w.how || w.happened).slice(0, 3).map(w => `<div class="cxw"><b>${esc(w.by)}</b> ${esc(w.status === 'woke' ? (w.answer === 'answered' ? 'woke and answered' : 'woken') : w.status.replace(/_/g, ' '))} <small>${ago(w.at)}${w.reply ? ' — ' + esc(w.reply.slice(0, 90)) : w.happened ? ' — ' + esc(w.happened.slice(0, 90)) : ''}</small></div>`).join('');
+  return `<div class="cxaway ${a.on ? 'live' : ''}">
+    <label class="cxsw"><span><b>🌙 While you're away</b><small>${esc(line)}</small></span><input type="checkbox" class="tog" id="cxAway" ${a.on ? 'checked' : ''}></label>
+    <small class="cxawh">Keeps your AIs working on their missions for days: MiniNet starts with Windows, reopens if it closes, keeps the laptop awake while an AI has work, and wakes Codex in the background even when the screen is locked.</small>
+    ${a.on ? `<label class="cxbat"><input type="checkbox" id="cxAwayBat" ${a.battery ? 'checked' : ''}> Keep working on battery too${a.onBattery ? ' (on battery now)' : ''}</label>` : ''}
+    ${a.on && recent ? `<div class="cxwl">${recent}</div>` : ''}
+  </div>`;
 }
 async function renderAgentsAdvanced(body) {
   const c = await window.app.agentConfig();
