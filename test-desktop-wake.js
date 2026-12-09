@@ -44,5 +44,9 @@ fs.writeFileSync(path.join(HOME, 'session_index.jsonl'), line({ id: A, thread_na
   ok('Codex: the answer after the wake-up is read from the thread file', ans.ok && ans.reply === 'Uploaded the video. CODEX-CONTINUED' && started, JSON.stringify(ans));
   const old = await desk.answer({ app: 'codex', id: B }, '(MiniNet wake-up #8, ref zzzzzz)', { file: fb, from: fs.statSync(fb).size, at: Date.now() - 100e3 }, { maxMs: 9000 });
   ok('Codex: a wake-up that never reached the thread is reported, not invented', !old.ok, JSON.stringify(old));
+  // Claude Desktop shows a Code session opened by claude://claude.ai/code/<id> at claude.ai/epitaxy/<id> (live, 9 Dec 2026)
+  const hc = desk.claudeHome('claude://claude.ai/code/session_01D35sUF4rXj4LGQKdxZvvie'), he = desk.claudeHome('https://claude.ai/epitaxy/session_01D35sUF4rXj4LGQKdxZvvie');
+  ok('Claude Code session: the /epitaxy/ address the app shows is the same conversation (opened by its /code/ link)', hc && he && hc.id === he.id && he.link === hc.link && 'https://claude.ai/epitaxy/session_01D35sUF4rXj4LGQKdxZvvie'.includes('/' + hc.id), JSON.stringify({ hc, he }));
+  ok('…and a different conversation never matches', !'https://claude.ai/epitaxy/session_OTHER000000000000'.includes('/' + hc.id));
   console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
 })();

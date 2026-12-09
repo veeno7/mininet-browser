@@ -65,10 +65,12 @@ function ask(cmd, args = {}, ms = 45000) {
 const look = (app, tail = 0) => ask('look', { app, tail }).then(r => { if (!r.ok) throw new Error(r.error); return r.state; });
 
 /* ---------- Claude Desktop conversations ---------- */
-const CLAUDE_PATH = /^(?:claude:\/\/claude\.ai|https:\/\/claude\.ai)(\/(?:chat|project|code)\/[A-Za-z0-9_-]{8,})\/?(?:[?#].*)?$/i;
+const CLAUDE_PATH = /^(?:claude:\/\/claude\.ai|https:\/\/claude\.ai)(\/(?:chat|project|code|epitaxy)\/[A-Za-z0-9_-]{8,})\/?(?:[?#].*)?$/i;
 function claudeHome(link, title) {
   const m = String(link || '').trim().match(CLAUDE_PATH); if (!m) return null;
-  return { app: 'claude', id: m[1].split('/').pop(), path: m[1], link: 'claude://claude.ai' + m[1], title: title ? String(title).replace(/\s+-\s+Claude$/, '') : null };
+  // Claude Desktop shows a Code session opened by claude://claude.ai/code/<id> at claude.ai/epitaxy/<id>: open by /code/
+  const p = m[1].replace(/^\/epitaxy\//i, '/code/');
+  return { app: 'claude', id: m[1].split('/').pop(), path: p, link: 'claude://claude.ai' + p, title: title ? String(title).replace(/\s+-\s+Claude$/, '') : null };
 }
 
 /* ---------- Codex Desktop threads ---------- */
@@ -149,11 +151,12 @@ async function find(app, link, key, tool = /wake[ _]?me/i) {
 /* ---------- waking ---------- */
 function soft(code, msg) { return Object.assign(new Error(msg), { code, soft: SOFT.has(code) }); }
 const where = h => `${LABEL[h.app]} conversation "${h.title || h.id}"`;
+const idKey = h => '/' + h.id;   // the conversation's own id in the app's address: /chat/<id>, /code/<id>, /epitaxy/<id>…
 // marker = text that is only in this wake-up, so a wake-up is never sent twice
 async function wake(home, text, marker) {
   const app = home.app;
   let st = await look(app).catch(e => { throw soft('timeout', e.message); });
-  const showing = s => s && s.window && (app === 'claude' ? String(s.url || '').includes(home.path) : true);
+  const showing = s => s && s.window && (app === 'claude' ? String(s.url || '').includes(idKey(home)) : true);
   const titled = s => app !== 'codex' || !home.title || (s && s.title === home.title);
   if (app === 'codex' || !showing(st) || st.minimized) {
     // the app's own link opens exactly that conversation (and starts the app if it was closed)
@@ -168,7 +171,7 @@ async function wake(home, text, marker) {
   if (!st || !st.running) throw soft('not_open', `${LABEL[app]} did not start`);
   if (!showing(st)) throw soft('wrong_conversation', `${LABEL[app]} did not open ${where(home)} (it shows ${st.url || st.title || 'nothing'}) — nothing was sent`);
   const expect = { mustNotContain: alnum(marker) };
-  if (app === 'claude') expect.url = home.path;
+  if (app === 'claude') expect.url = idKey(home);
   else {
     const file = home.file && fs.existsSync(home.file) ? home.file : fileOfThread(home.id);
     if (!file) throw soft('wrong_conversation', `the Codex thread ${home.id} no longer exists — nothing was sent`);
@@ -210,7 +213,7 @@ async function answer(home, marker, sent, { maxMs = 40 * 60e3, onStart } = {}) {
   while (Date.now() < until) {
     await sleep(5000);
     let st; try { st = await look('claude', 20000); } catch { continue; }
-    if (!String(st.url || '').includes(home.path)) { if (started) return { ok: true, reply: '(Claude Desktop moved to another conversation before MiniNet could read the answer)' }; continue; }
+    if (!String(st.url || '').includes(idKey(home))) { if (started) return { ok: true, reply: '(Claude Desktop moved to another conversation before MiniNet could read the answer)' }; continue; }
     if (st.busy) { if (!started) { started = true; onStart && onStart(); } idle = 0; continue; }
     if (!started && !alnum(st.text).includes(m)) continue;
     if (++idle < 2) continue;
