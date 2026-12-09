@@ -33,7 +33,8 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', async line => {
   if (!line.trim()) return;
   let msg; try { msg = JSON.parse(line); } catch { return; }
-  if (msg.method === 'initialize' && msg.params && msg.params.clientInfo) msg.params.clientInfo.name = (msg.params.clientInfo.name || 'client') + ' (mininet-bridge)';
+  // MININET_CLIENT_NAME: set only by MiniNet itself when it starts an AI in the background, so that AI keeps its name
+  if (msg.method === 'initialize' && msg.params && msg.params.clientInfo) msg.params.clientInfo.name = process.env.MININET_CLIENT_NAME ? 'mininet-name:' + String(process.env.MININET_CLIENT_NAME).slice(0, 60) : (msg.params.clientInfo.name || 'client') + ' (mininet-bridge)';
   try {
     const r = await post(msg);
     if (r) out(r);

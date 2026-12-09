@@ -24,6 +24,7 @@ let findFails = null, wakeScript = [];   // next results for desk.wake: 'ok' | e
 desk.find = async (appName, link, key) => {
   finds.push({ appName, link, key });
   if (findFails) throw new Error(findFails);
+  if (appName === 'claude-code') return { home: { app: 'claude-code', id: '5f2a5846-80dc-4676-8fd2-d5c6670057da', cwd: require('os').tmpdir(), title: 'Claude Code session' }, how: 'session file' };
   if (appName === 'claude') return { home: desk.claudeHome(link || 'https://claude.ai/chat/aaaaaaaa-1111-2222-3333-444444444444', 'Test conversation - Claude'), how: link ? 'the link you gave' : 'the conversation Claude Desktop is showing' };
   return { home: { ...desk.codexHome('01a1985f-6af0-7a23-8a1a-46eb00b9d37b'), title: 'Check MiniNet browser capabilities' }, how: 'session file' };
 };
@@ -240,6 +241,51 @@ const fs = require('fs'); let input = ''; process.stdin.on('data', d => input +=
     ok('locked screen: Claude Desktop waits for the unlock (nothing sent)', !!(await until(async () => a4 && a4.status === 'retry' && a4.waitingOn === 'locked' && a4, 20000)) && sent.length === before4, a4 && JSON.stringify({ status: a4.status, w: a4.waitingOn }));
     process.env.MININET_TEST_LOCKED = '0'; if (a4) a4.retryAt = Date.now();
     ok('…and is woken in its window once unlocked', !!(await until(async () => a4 && a4.status === 'woke' && sent.length > before4 && a4, 20000)));
+
+    // ---- Claude: a Claude Code session is resumed in the background; a Claude Desktop chat's mission is handed over ----
+    console.log('— Claude in the background');
+    process.env.MINI_FAKE = '1';
+    const fakeClaudeLog = path.join(FK, 'claude-calls.jsonl'); fs.rmSync(fakeClaudeLog, { force: true });
+    fs.writeFileSync(path.join(FK, 'claude'), `#!/usr/bin/env node
+const fs = require('fs'); const a = process.argv.slice(2);
+if (a[0] === 'auth') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }
+let input = ''; process.stdin.on('data', d => input += d); process.stdin.on('end', () => {
+  const i = a.indexOf('--mcp-config'); let mcp = null; try { mcp = JSON.parse(fs.readFileSync(a[i + 1], 'utf8')); } catch {}
+  fs.appendFileSync(${JSON.stringify(fakeClaudeLog)}, JSON.stringify({ args: a, input, cwd: process.cwd(), mcp }) + '\\n');
+  const r = a.indexOf('--resume'), sid = r >= 0 ? a[r + 1] : 'bbbbbbbb-0000-4000-8000-000000000001';
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid }));
+  setTimeout(() => { console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Claude carried on in the background' }] } }));
+    console.log(JSON.stringify({ type: 'result', is_error: false, result: 'Claude carried on in the background', session_id: sid })); process.exit(0); }, 2000);
+}); `, { mode: 0o755 });
+    process.env.MININET_CLAUDE = path.join(FK, 'claude');
+    const hw = require('./headless-wake'); await hw.refreshClaudeAuth();
+    ok('the Claude Code program is found and signed in', hw.claudeSignedIn() === true);
+    const ccalls = () => { try { return fs.readFileSync(fakeClaudeLog, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; } };
+    agent.setAway(false); process.env.MININET_TEST_LOCKED = '0';
+    r1 = await call('wake_me', { seconds: 1, then: 'claude code test: carry on' }, 'Claude Code');
+    const a5 = byId(r1.data && r1.data.watching);
+    const d5 = await until(async () => a5 && a5.answer === 'answered' && a5, 30000);
+    const c5 = ccalls()[0] || {};
+    ok('Claude Code: its own session is resumed in the background', d5 && /in the background/.test(d5.how) && c5.args && c5.args[c5.args.indexOf('--resume') + 1] === '5f2a5846-80dc-4676-8fd2-d5c6670057da' && String(c5.input).includes('claude code test'), JSON.stringify({ how: a5 && a5.how, st: a5 && a5.status, err: a5 && a5.lastError, args: c5.args }));
+    const ent = c5.mcp && c5.mcp.mcpServers && c5.mcp.mcpServers['mininet-browser'];
+    ok('…with MiniNet connected for that run only (own name, MiniNet tools allowed; the owner\'s Claude settings untouched)', !!ent && ent.env && ent.env.MININET_CLIENT_NAME === 'Claude Code' && c5.args.includes('--allowedTools') && c5.args[c5.args.indexOf('--allowedTools') + 1] === 'mcp__mininet-browser', JSON.stringify(c5.mcp));
+    ok('…and its answer is recorded', d5 && /Claude carried on/.test(d5.reply));
+
+    // Claude Desktop chat with a mission, owner away and the screen locked → Claude Code takes the mission over
+    const ms = await call('mission_start', { goal: 'Handover test: finish the report page', success_criteria: ['report saved'], nudge_after_seconds: 30 }, 'Claude Desktop');
+    const hmid = ms.data && ms.data.mission;
+    agent.setAway(true); process.env.MININET_TEST_LOCKED = '1';
+    const before6 = sent.length;
+    const hw6 = await until(async () => W().find(w => w.cond.mission === hmid && w.handedOver), 80000);
+    ok('locked + away: a Claude Desktop chat\'s mission is handed to Claude Code in the background', !!hw6 && sent.length === before6, JSON.stringify(W().filter(w => w.cond.mission === hmid).map(w => ({ st: w.status, how: w.how, err: w.lastError }))));
+    const c6 = ccalls().find(c => String(c.input).includes('Handover test')) || {};
+    ok('…as a new session (nothing typed into the Claude Desktop chat), given the mission record', c6.args && !c6.args.includes('--resume') && /mission record so far/i.test(c6.input) && /Claude Desktop/.test(c6.input), JSON.stringify(c6.args));
+    const hm = agent.awayStatus().missions.find(m => m.id === hmid);
+    ok('…and the mission now belongs to that session (its mission tools work; later nudges resume it)', hm && /^Claude Code \(away/.test(hm.client) && hm.home && hm.home.app === 'claude-code' && hm.handedOver && c6.mcp && c6.mcp.mcpServers['mininet-browser'].env.MININET_CLIENT_NAME === hm.client, JSON.stringify(hm));
+    const mr = await call('mission_report', {}, hm && hm.client);
+    ok('…the new session can read and continue the mission', !mr.err && mr.data && mr.data.id === hmid, mr.t.slice(0, 200));
+    await call('mission_finish', { summary: 'handover test done' }, hm && hm.client);
+    agent.setAway(false); process.env.MININET_TEST_LOCKED = '0';
     }
     const keep = agent._wake._test;
     ok('helpers are still restarted, Orbit still written to', keep.channelFor('Orbit · Helper 2').kind === 'helper' && keep.channelFor('Orbit').kind === 'orbit');

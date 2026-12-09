@@ -30,9 +30,56 @@ function codexExe() {
   const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   return firstFile([isWin && path.join(local, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe')]) || onPath(isWin ? ['codex.exe'] : ['codex']);
 }
+// Claude Code: the standalone install, or the copy Claude Desktop keeps for its "Code" tab (the newest version)
+const verKey = v => String(v).split('.').map(n => String(+n || 0).padStart(6, '0')).join('.');
+function bundledClaude() {
+  const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), roam = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  const roots = [path.join(roam, 'Claude', 'claude-code')];
+  try { for (const d of fs.readdirSync(path.join(local, 'Claude-Data'))) roots.push(path.join(local, 'Claude-Data', d, 'claude-code')); } catch {}
+  const found = [];
+  for (const r of roots) {
+    let vers = []; try { vers = fs.readdirSync(r); } catch { continue; }
+    for (const v of vers) { if (!/^\d+\.\d+/.test(v)) continue; let subs = []; try { subs = fs.readdirSync(path.join(r, v)); } catch {}
+      for (const x of ['', ...subs]) { const f = path.join(r, v, x, isWin ? 'claude.exe' : 'claude'); try { if (fs.statSync(f).isFile()) found.push({ f, v }); } catch {} } }
+  }
+  found.sort((a, b) => verKey(b.v) < verKey(a.v) ? -1 : 1);
+  return found.length ? found[0].f : null;
+}
 function claudeExe() {
   if ('MININET_CLAUDE' in process.env) return firstFile([process.env.MININET_CLAUDE]);
-  return firstFile([path.join(os.homedir(), '.local', 'bin', isWin ? 'claude.exe' : 'claude'), path.join(os.homedir(), '.claude', 'local', isWin ? 'claude.exe' : 'claude')]) || onPath(isWin ? ['claude.exe'] : ['claude']);
+  return firstFile([path.join(os.homedir(), '.local', 'bin', isWin ? 'claude.exe' : 'claude'), path.join(os.homedir(), '.claude', 'local', isWin ? 'claude.exe' : 'claude')]) || onPath(isWin ? ['claude.exe'] : ['claude']) || bundledClaude();
+}
+// MiniNet's own connection for the Claude Code sessions it runs (passed on the command line: the owner's Claude settings
+// are never changed). name = the AI name MiniNet shows for that session.
+let mcpEntry = null, mcpDir = os.tmpdir();
+function setMcp(entry, dir) { mcpEntry = entry; if (dir) mcpDir = dir; }
+function mcpFile(name) {
+  if (!mcpEntry) return null;
+  const f = path.join(mcpDir, 'claude-mcp-' + String(name).replace(/[^A-Za-z0-9]+/g, '-').slice(0, 40) + '.json');
+  const e = { ...mcpEntry, env: { ...(mcpEntry.env || {}), MININET_CLIENT_NAME: name } };
+  try { fs.writeFileSync(f, JSON.stringify({ mcpServers: { 'mininet-browser': e } }, null, 1)); return f; } catch { return null; }
+}
+// is the Claude Code program signed in to the owner's Claude account? (cached; checked again in the background)
+let claudeAuth = { at: 0, v: null, busy: false };
+function claudeSignedIn() {
+  if (Date.now() - claudeAuth.at > 60e3 && !claudeAuth.busy) refreshClaudeAuth();
+  return claudeAuth.v === true;
+}
+function refreshClaudeAuth() {
+  const exe = claudeExe(); if (!exe) { claudeAuth = { at: Date.now(), v: false, busy: false }; return Promise.resolve(false); }
+  claudeAuth.busy = true;
+  return new Promise(ok => execFile(exe, ['auth', 'status'], { windowsHide: true, timeout: 20000 }, (e, out) => {
+    let v = false; try { v = JSON.parse(String(out)).loggedIn === true; } catch { v = /"loggedIn":\s*true/.test(String(out)); }
+    claudeAuth = { at: Date.now(), v, busy: false }; ok(v);
+  }));
+}
+// the owner signs in once: a window with Claude's own sign-in opens (it opens their browser to approve)
+function claudeLogin() {
+  const exe = claudeExe(); if (!exe) throw new Error('Claude Code was not found on this computer (it comes with the Claude Desktop app).');
+  if (isWin) spawn('cmd.exe', ['/c', `start "Sign in Claude for MiniNet" "${exe}" auth login`], { detached: true, stdio: 'ignore', windowsVerbatimArguments: true }).unref();
+  else spawn(exe, ['auth', 'login'], { detached: true, stdio: 'ignore' }).unref();
+  claudeAuth.at = 0;
+  return true;
 }
 
 /* ---------- is the screen locked? (the window way cannot work then) ---------- */
@@ -87,15 +134,15 @@ function codexCwd(file) {
 function can(home) {
   if (!home) return false;
   if (home.app === 'codex') return !!codexExe();
-  if (home.app === 'claude-code') return !!claudeExe();
+  if (home.app === 'claude-code') return !!claudeExe() && claudeSignedIn();
   return false;
 }
 const isRunning = home => !!(home && running.has(home.app + ':' + home.id));
 
 // Start the AI's next turn in its own conversation with the wake-up. Resolves when the program has STARTED (so
 // MiniNet's timer is not held up); onDone gets { ok, reply, network } when the turn ends.
-function wake(home, text, { onStart, onDone, maxMs = 3 * 3600e3 } = {}) {
-  const key = home.app + ':' + home.id;
+function wake(home, text, { onStart, onDone, onSession, maxMs = 3 * 3600e3 } = {}) {
+  const key = home.app + ':' + (home.id || 'new-' + Date.now());
   if (running.has(key)) return Promise.reject(Object.assign(new Error('a background turn is already running in that conversation'), { code: 'busy', soft: true }));
   let exe, args, cwd;
   if (home.app === 'codex') {
@@ -106,7 +153,8 @@ function wake(home, text, { onStart, onDone, maxMs = 3 * 3600e3 } = {}) {
     cwd = (home.file && codexCwd(home.file)) || os.homedir();
   } else if (home.app === 'claude-code') {
     exe = claudeExe(); if (!exe) return Promise.reject(new Error('the Claude Code command line was not found on this computer'));
-    args = ['-p', '--resume', home.id, '--output-format', 'stream-json', '--verbose', '--allowedTools', 'mcp__mininet-browser'];
+    const mf = mcpFile(home.name || 'Claude Code');
+    args = ['-p', ...(home.id ? ['--resume', home.id] : []), '--output-format', 'stream-json', '--verbose', '--allowedTools', 'mcp__mininet-browser', ...(mf ? ['--mcp-config', mf] : [])];
     cwd = home.cwd || os.homedir();
   } else return Promise.reject(new Error('this conversation can only be woken through its app window'));
   try { if (!fs.statSync(cwd).isDirectory()) cwd = os.homedir(); } catch { cwd = os.homedir(); }
@@ -129,9 +177,10 @@ function wake(home, text, { onStart, onDone, maxMs = 3 * 3600e3 } = {}) {
     const line = l => {
       let o; try { o = JSON.parse(l); } catch { return; }
       if (!started && (o.type === 'thread.started' || o.type === 'turn.started' || o.type === 'system')) { started = true; onStart && onStart(); }
+      if (o.type === 'system' && o.session_id && !home.id) { home.id = String(o.session_id).toLowerCase(); onSession && onSession(home.id); }
       if (o.type === 'item.completed' && o.item && o.item.type === 'agent_message') last = o.item.text;
       if (o.type === 'assistant' && o.message && Array.isArray(o.message.content)) { const t = o.message.content.filter(c => c.type === 'text').map(c => c.text).join('\n'); if (t) last = t; }
-      if (o.type === 'result') { if (o.is_error) failed = String(o.result || o.subtype || 'error'); else if (o.result) last = o.result; }
+      if (o.type === 'result') { if (o.is_error) { failed = String(o.result || o.api_error || o.subtype || 'error'); if (/not logged in|\/login|no_credential/i.test(failed + (o.api_error || ''))) claudeAuth = { at: Date.now(), v: false, busy: false }; } else if (o.result) last = o.result; }
       if (o.type === 'turn.failed' || o.type === 'error') failed = String((o.error && o.error.message) || o.message || 'error');
     };
     p.stdout.setEncoding('utf8');
@@ -150,4 +199,4 @@ function wake(home, text, { onStart, onDone, maxMs = 3 * 3600e3 } = {}) {
 }
 function stopAll() { for (const [, r] of running) { try { r.proc.kill(); } catch {} } running.clear(); }
 
-module.exports = { can, wake, isRunning, screenLocked, findClaudeCode, codexExe, claudeExe, stopAll, running: () => [...running.keys()], NET };
+module.exports = { can, wake, isRunning, screenLocked, findClaudeCode, codexExe, claudeExe, claudeSignedIn, refreshClaudeAuth, claudeLogin, setMcp, stopAll, running: () => [...running.keys()], NET };

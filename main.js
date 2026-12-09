@@ -799,7 +799,7 @@ function relayStart(conf) {
 // Keep the laptop from sleeping while the link is on and it is plugged in (on battery it may sleep as usual), and in
 // away mode while an AI has work going (a mission, a wake-up, a background turn) — on battery too only if the owner
 // allowed it. The display may still turn off. Closing the lid still follows Windows' own lid setting.
-const awake = { id: null, why: '' };
+const awake = { id: null, why: '', screen: null };
 function awayHasWork() { try { const st = agent.awayStatus(); return st.missions.length > 0 || st.waiting > 0 || st.background.length > 0; } catch { return false; } }
 function keepAwake() {
   const ac = !powerMonitor.isOnBatteryPower();
@@ -808,6 +808,12 @@ function keepAwake() {
   const want = link || work, why = link ? 'link on, plugged in' : 'away mode: an AI is working';
   if (want && awake.id == null) { awake.id = powerSaveBlocker.start('prevent-app-suspension'); awake.why = why; tunnelLog('keeping the laptop awake (' + why + ')'); }
   if (!want && awake.id != null) { try { powerSaveBlocker.stop(awake.id); } catch {} awake.id = null; tunnelLog('laptop may sleep again'); }
+  // a Claude Desktop chat can only be woken through its window, and Windows locks when the screen turns off: while such
+  // work is waiting and Claude Code cannot take it over in the background, the screen is kept on so it never locks
+  let screen = false;
+  if (away.on && (ac || away.battery)) { try { screen = agent.awayStatus().missions.some(m => m.home && m.home.app === 'claude') && !require('./headless-wake').can({ app: 'claude-code' }); } catch {} }
+  if (screen && awake.screen == null) { awake.screen = powerSaveBlocker.start('prevent-display-sleep'); tunnelLog('keeping the screen on (a Claude Desktop chat has a mission; Claude Code is not signed in)'); }
+  if (!screen && awake.screen != null) { try { powerSaveBlocker.stop(awake.screen); } catch {} awake.screen = null; tunnelLog('the screen may turn off again'); }
 }
 /* ---------- away mode: MiniNet keeps the AIs working while the owner is away ---------- */
 const away = { on: false, battery: false, loginWas: null };
@@ -836,11 +842,18 @@ function setAway(o = {}) {
   saveAway(); agent.setAway(away.on); keepAwake();
   return awayState();
 }
-function awayState() { let st = {}; try { st = agent.awayStatus(); } catch {} return { on: away.on, battery: away.battery, startsWithWindows: loginItem(), keepingAwake: awake.id != null ? awake.why : null, onBattery: powerMonitor.isOnBatteryPower(), ...st }; }
+function awayState() {
+  let st = {}; try { st = agent.awayStatus(); } catch {}
+  const hw = require('./headless-wake');
+  return { on: away.on, battery: away.battery, startsWithWindows: loginItem(), keepingAwake: awake.id != null ? awake.why : null, screenOn: awake.screen != null, onBattery: powerMonitor.isOnBatteryPower(),
+    codex: !!hw.codexExe(), claude: { found: !!hw.claudeExe(), signedIn: hw.claudeSignedIn() }, ...st };
+}
 app.on('before-quit', () => { if (away.on) saveAway({ cleanQuitAt: Date.now() }); stopWatchdog(); });
 ipcMain.handle('away', async (e, op, opts) => {
   if (e.sender !== (win && win.webContents)) throw new Error('Not allowed');
   if (op === 'set') return setAway(opts || {});
+  if (op === 'claude-login') { require('./headless-wake').claudeLogin(); return { ok: true }; }
+  if (op === 'claude-check') { await require('./headless-wake').refreshClaudeAuth(); keepAwake(); return awayState(); }
   return awayState();
 });
 function loginItem(on) {
@@ -1510,6 +1523,7 @@ app.whenReady().then(async () => {
   powerMonitor.on('resume', () => { tunnelLog('woke from sleep'); const p = tunnel.proc; if (p && p.relay) p.relay.kick(); });
   powerMonitor.on('unlock-screen', () => { const p = tunnel.proc; if (p && p.relay) p.relay.kick(); });
   powerMonitor.on('on-ac', keepAwake); powerMonitor.on('on-battery', keepAwake);
+  try { const hw = require('./headless-wake'); hw.setMcp(mcpStdioEntry(), path.join(app.getPath('userData'), 'wake')); hw.refreshClaudeAuth().then(keepAwake).catch(() => {}); } catch (e) { startLog('ERROR headless ' + e.message); }
   try { loadAway(); if (away.on) { if (!loginItem()) loginItem(true); startWatchdog(); startLog('away mode is on' + (process.argv.includes('--from-watchdog') ? ' (started again by the watchdog)' : '')); } } catch (e) { startLog('ERROR away ' + e.message); }
   setInterval(keepAwake, 60000); keepAwake();
 });

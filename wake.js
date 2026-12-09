@@ -41,7 +41,7 @@ const ago = ms => ms < 90e3 ? Math.round(ms / 1000) + ' seconds' : ms < 5400e3 ?
 
 function install(TOOLS, x) {
   const { notify = () => {}, audit = () => {}, downloadsDir, events, eventSeq, startHelper, helperInfo, orbitWake,
-    missions = () => [], activity = () => ({ busy: 0, last: 0 }), paused = () => false, watchEvents = () => {}, callTool = null, away = () => false } = x;
+    missions = () => [], activity = () => ({ busy: 0, last: 0 }), paused = () => false, watchEvents = () => {}, callTool = null, away = () => false, handoff = null } = x;
   const continued = new Map();   // mission id -> { n, last }
   let dir = '', watches = [], seq = 0, homes = {}, busy = false, timer = null;
   const file = () => path.join(dir, 'wakeups.json');
@@ -61,8 +61,8 @@ function install(TOOLS, x) {
     return { kind: 'inbox' };
   }
   function describeChannel(c) {
-    if (c.kind === 'desktop' && c.home.app === 'claude-code') return `by resuming your Claude Code session ${c.home.id} in the background (no window needed)`;
-    return c.kind === 'desktop' ? `by opening your conversation "${c.home.title || c.home.id}" in the ${desk.LABEL[c.home.app]} app on this computer and writing the wake-up there (never a website or a new conversation)${c.home.app === 'codex' ? '; when the screen is locked or the owner is away, Codex resumes that same thread in the background instead' : ''}`
+    if (c.kind === 'desktop' && c.home.app === 'claude-code') return `by resuming your Claude Code session ${c.home.id || ''} in the background (no window needed)`;
+    return c.kind === 'desktop' ? `by opening your conversation "${c.home.title || c.home.id}" in the ${desk.LABEL[c.home.app]} app on this computer and writing the wake-up there (never a website or a new conversation)${c.home.app === 'codex' ? '; when the screen is locked or the owner is away, Codex resumes that same thread in the background instead' : c.home.app === 'claude' ? '; if that window cannot be used while the owner is away or the screen is locked, a Claude Code session takes the job over in the background' : ''}`
       : c.kind === 'helper' ? 'by starting you again as a MiniNet helper with the same brain' : c.kind === 'orbit' ? 'by writing in the Orbit chat'
       : 'MiniNet cannot reach you by itself: it keeps the wake-up in wake_list and tells the owner';
   }
@@ -149,13 +149,22 @@ function install(TOOLS, x) {
       const h = c.home, bg = headless.can(h);
       const locked = await headless.screenLocked().catch(() => false);
       if (h.app === 'claude-code' || (bg && (away() || locked))) return deliverHeadless(w, locked ? 'the screen is locked' : h.app === 'claude-code' ? null : 'away mode is on');
-      if (locked) throw Object.assign(new Error(`the screen is locked, so the ${desk.LABEL[h.app]} window cannot be used — MiniNet tries again when it is unlocked`), { code: 'locked', soft: true });
+      // a Claude Desktop chat lives only in its window: when that cannot be used while the owner is away, a Claude Code
+      // session takes the job over in the background (the owner can still read the chat later)
+      const canHand = h.app === 'claude' && !!handoff && headless.can({ app: 'claude-code' });
+      if (locked) {
+        if (canHand) return handOver(w, 'the screen is locked');
+        throw Object.assign(new Error(`the screen is locked, so the ${desk.LABEL[h.app]} window cannot be used — MiniNet tries again when it is unlocked`), { code: 'locked', soft: true });
+      }
       let r;
       try { r = await desk.wake(h, msg, marker(w)); }
       catch (e) {
         // the window way did not work (app would not open, wrong thread showing, helper stuck…): Codex can still be
-        // resumed by its id in the background. Not when the AI is busy there or the owner is typing in it.
-        if (bg && !['busy', 'owner_draft'].includes(e.code)) return deliverHeadless(w, 'the app window did not work: ' + e.message);
+        // resumed by its id in the background; a Claude Desktop chat is handed over while the owner is away.
+        // Never when the AI is busy there or the owner is typing in it.
+        if (['busy', 'owner_draft'].includes(e.code)) throw e;
+        if (bg) return deliverHeadless(w, 'the app window did not work: ' + e.message);
+        if (canHand && away()) return handOver(w, 'the Claude Desktop window could not be used: ' + e.message);
         throw e;
       }
       const where = `${desk.LABEL[h.app]} conversation "${r.title || h.title || h.id}"`;
@@ -179,6 +188,27 @@ function install(TOOLS, x) {
     w.answer = 'waiting'; w.headless = true; save();
     if (r.done) setTimeout(() => headlessDone(w, r.done), 0);
     return `resumed the ${desk.LABEL[h.app]} conversation "${h.title || h.id}" in the background${why ? ' (' + why + ')' : ''}`;
+  }
+  async function handOver(w, why) {
+    const from = w.channel.home, mid = w.cond.mission || null;
+    const name = 'Claude Code (away · ' + (mid ? String(mid).slice(-6) : '#' + w.id) + ')';
+    const brief = await handoff.brief(w.by, mid).catch(() => '');
+    const prompt = `You are Claude, taking over a job for the owner of this computer while they are away. Another Claude — in the Claude Desktop app, conversation "${from.title || from.id}" — was doing it with MiniNet Browser, but it cannot be reached right now (${why}). Carry the job on yourself with the MiniNet Browser tools (mcp__mininet-browser__…).\n\nWhat MiniNet was going to tell it:\n${w.message}\n\n${brief}\n\n` +
+      (mid ? 'The mission is now yours: call mission_report first to see the checkpoint, carry on, prove each criterion with mission_verify, and end with mission_finish. ' : 'Do what its note says. ') +
+      'Never type passwords, codes or payment details; if the owner is needed, use ask_user and stop. If something takes a while, use wake_me and stop — MiniNet wakes you again. When you stop, reply with a short summary of what you did and what is left.';
+    let dirH = null; try { dirH = path.join(dir, 'handoff'); fs.mkdirSync(dirH, { recursive: true }); } catch { dirH = null; }
+    const home = { app: 'claude-code', id: null, name, cwd: dirH, title: name, from: { app: from.app, id: from.id, title: from.title, link: from.link } };
+    if (mid) handoff.transfer(mid, name, home);   // before it starts, so its mission tools find the mission
+    let r;
+    try {
+      r = await headless.wake(home, prompt, { onStart: () => { w.startedAt = Date.now(); save(); }, onDone: res => headlessDone(w, res),
+        onSession: id => { home.link = 'claude-code://session/' + id; homes[norm(name)] = home; if (mid) handoff.transfer(mid, name, home); save(); } });
+    } catch (e) { if (mid) handoff.transfer(mid, w.by, from); if (e.network) e.retryMs = 120e3; throw e; }
+    w.channel = { kind: 'desktop', home }; w.handedOver = { from: w.by, to: name, why }; w.answer = 'waiting'; w.headless = true; save();
+    if (r.done) setTimeout(() => headlessDone(w, r.done), 0);
+    audit('wake', 'handover', `#${w.id} ${w.by} → ${name}: ${why}`);
+    notify({ type: 'wake', text: `${w.by} could not be reached (${why}) — Claude Code took the job over in the background` });
+    return `handed the job to ${name}, a Claude Code session in the background (${why}); the Claude Desktop conversation "${from.title || from.id}" was not changed`;
   }
   function headlessDone(w, res) {
     if (!res.ok && res.network && Date.now() < w.t + (w.maxHours + 2) * 3600e3) {

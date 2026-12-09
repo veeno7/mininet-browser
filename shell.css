@@ -362,3 +362,4 @@ textarea.inp{font:12px Consolas,monospace;min-height:120px;resize:vertical;user-
 .cxaway .cxbat{display:flex;gap:6px;align-items:center;margin-top:8px;font-size:12px}
 .cxaway .cxwl{margin-top:8px;border-top:1px solid var(--line,#2a2f3a);padding-top:6px}
 .cxaway .cxw{font-size:12px;padding:3px 0}.cxaway .cxw small{opacity:.7}
+.cxaway .cxwho{margin-top:8px;display:grid;gap:6px;font-size:12px}.cxaway .cxwho>div{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.cxaway .cxwho small{opacity:.8}
