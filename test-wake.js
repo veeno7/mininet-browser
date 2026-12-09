@@ -236,11 +236,19 @@ const fs = require('fs'); let input = ''; process.stdin.on('data', d => input +=
     // a locked screen: Claude Desktop can only be reached through its window → it waits, nothing is typed anywhere
     agent.setAway(false); process.env.MININET_TEST_LOCKED = '1';
     const before4 = sent.length;
+    wakeScript = ['not_reachable'];   // the window cannot be used while locked
     r1 = await call('wake_me', { seconds: 1, then: 'away test four: locked' }, 'Claude');
     const a4 = byId(r1.data && r1.data.watching);
-    ok('locked screen: Claude Desktop waits for the unlock (nothing sent)', !!(await until(async () => a4 && a4.status === 'retry' && a4.waitingOn === 'locked' && a4, 20000)) && sent.length === before4, a4 && JSON.stringify({ status: a4.status, w: a4.waitingOn }));
+    ok('locked screen: the Claude chat is tried; if its window cannot be used, MiniNet waits for the unlock (nothing lost)', !!(await until(async () => a4 && a4.status === 'retry' && a4.waitingOn === 'locked' && a4, 20000)) && sent.length === before4, a4 && JSON.stringify({ status: a4.status, w: a4.waitingOn, e: a4.lastError }));
     process.env.MININET_TEST_LOCKED = '0'; if (a4) a4.retryAt = Date.now();
     ok('…and is woken in its window once unlocked', !!(await until(async () => a4 && a4.status === 'woke' && sent.length > before4 && a4, 20000)));
+    process.env.MININET_TEST_LOCKED = '1'; agent.setAway(true);
+    const before4b = sent.length;
+    r1 = await call('wake_me', { seconds: 1, then: 'away test four b: locked but the window works' }, 'Claude');
+    const a4b = byId(r1.data && r1.data.watching);
+    ok('away + locked: the wake-up is still written into the Claude Desktop chat itself (no hand-over)', !!(await until(async () => a4b && a4b.status === 'woke' && sent.length > before4b && /opened the Claude Desktop conversation/.test(a4b.how) && a4b, 20000)), a4b && JSON.stringify({ st: a4b.status, how: a4b.how, e: a4b.lastError }));
+    ok('the away status counts Claude chats waiting (so the screen is kept on)', typeof agent.awayStatus().claudeChats === 'number');
+    process.env.MININET_TEST_LOCKED = '0'; agent.setAway(false);
 
     // ---- Claude: a Claude Code session is resumed in the background; a Claude Desktop chat's mission is handed over ----
     console.log('— Claude in the background');
@@ -274,7 +282,7 @@ let input = ''; process.stdin.on('data', d => input += d); process.stdin.on('end
     // Claude Desktop chat with a mission, owner away and the screen locked → Claude Code takes the mission over
     const ms = await call('mission_start', { goal: 'Handover test: finish the report page', success_criteria: ['report saved'], nudge_after_seconds: 30 }, 'Claude Desktop');
     const hmid = ms.data && ms.data.mission;
-    agent.setAway(true); process.env.MININET_TEST_LOCKED = '1';
+    agent.setHandover(true); agent.setAway(true); process.env.MININET_TEST_LOCKED = '1';
     const before6 = sent.length;
     const hw6 = await until(async () => W().find(w => w.cond.mission === hmid && w.handedOver), 80000);
     ok('locked + away: a Claude Desktop chat\'s mission is handed to Claude Code in the background', !!hw6 && sent.length === before6, JSON.stringify(W().filter(w => w.cond.mission === hmid).map(w => ({ st: w.status, how: w.how, err: w.lastError }))));
@@ -285,7 +293,7 @@ let input = ''; process.stdin.on('data', d => input += d); process.stdin.on('end
     const mr = await call('mission_report', {}, hm && hm.client);
     ok('…the new session can read and continue the mission', !mr.err && mr.data && mr.data.id === hmid, mr.t.slice(0, 200));
     await call('mission_finish', { summary: 'handover test done' }, hm && hm.client);
-    agent.setAway(false); process.env.MININET_TEST_LOCKED = '0';
+    agent.setHandover(false); agent.setAway(false); process.env.MININET_TEST_LOCKED = '0';
     }
     const keep = agent._wake._test;
     ok('helpers are still restarted, Orbit still written to', keep.channelFor('Orbit · Helper 2').kind === 'helper' && keep.channelFor('Orbit').kind === 'orbit');

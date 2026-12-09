@@ -41,7 +41,7 @@ const ago = ms => ms < 90e3 ? Math.round(ms / 1000) + ' seconds' : ms < 5400e3 ?
 
 function install(TOOLS, x) {
   const { notify = () => {}, audit = () => {}, downloadsDir, events, eventSeq, startHelper, helperInfo, orbitWake,
-    missions = () => [], activity = () => ({ busy: 0, last: 0 }), paused = () => false, watchEvents = () => {}, callTool = null, away = () => false, handoff = null } = x;
+    missions = () => [], activity = () => ({ busy: 0, last: 0 }), paused = () => false, watchEvents = () => {}, callTool = null, away = () => false, handoff = null, handover = () => false } = x;
   const continued = new Map();   // mission id -> { n, last }
   let dir = '', watches = [], seq = 0, homes = {}, busy = false, timer = null;
   const file = () => path.join(dir, 'wakeups.json');
@@ -62,7 +62,7 @@ function install(TOOLS, x) {
   }
   function describeChannel(c) {
     if (c.kind === 'desktop' && c.home.app === 'claude-code') return `by resuming your Claude Code session ${c.home.id || ''} in the background (no window needed)`;
-    return c.kind === 'desktop' ? `by opening your conversation "${c.home.title || c.home.id}" in the ${desk.LABEL[c.home.app]} app on this computer and writing the wake-up there (never a website or a new conversation)${c.home.app === 'codex' ? '; when the screen is locked or the owner is away, Codex resumes that same thread in the background instead' : c.home.app === 'claude' ? '; if that window cannot be used while the owner is away or the screen is locked, a Claude Code session takes the job over in the background' : ''}`
+    return c.kind === 'desktop' ? `by opening your conversation "${c.home.title || c.home.id}" in the ${desk.LABEL[c.home.app]} app on this computer and writing the wake-up there (never a website or a new conversation)${c.home.app === 'codex' ? '; when the screen is locked or the owner is away, Codex resumes that same thread in the background instead' : c.home.app === 'claude' ? '; in away mode MiniNet keeps the screen on so this chat can always be written to' : ''}`
       : c.kind === 'helper' ? 'by starting you again as a MiniNet helper with the same brain' : c.kind === 'orbit' ? 'by writing in the Orbit chat'
       : 'MiniNet cannot reach you by itself: it keeps the wake-up in wake_list and tells the owner';
   }
@@ -149,22 +149,19 @@ function install(TOOLS, x) {
       const h = c.home, bg = headless.can(h);
       const locked = await headless.screenLocked().catch(() => false);
       if (h.app === 'claude-code' || (bg && (away() || locked))) return deliverHeadless(w, locked ? 'the screen is locked' : h.app === 'claude-code' ? null : 'away mode is on');
-      // a Claude Desktop chat lives only in its window: when that cannot be used while the owner is away, a Claude Code
-      // session takes the job over in the background (the owner can still read the chat later)
-      const canHand = h.app === 'claude' && !!handoff && headless.can({ app: 'claude-code' });
-      if (locked) {
-        if (canHand) return handOver(w, 'the screen is locked');
-        throw Object.assign(new Error(`the screen is locked, so the ${desk.LABEL[h.app]} window cannot be used — MiniNet tries again when it is unlocked`), { code: 'locked', soft: true });
-      }
+      // A Claude Desktop chat lives in its window: MiniNet writes the wake-up into that chat (in away mode the screen is
+      // kept on, so Windows does not lock). Handing the job to a background Claude Code session is off unless enabled.
+      const canHand = h.app === 'claude' && !!handoff && handover() && headless.can({ app: 'claude-code' });
+      if (locked && canHand) return handOver(w, 'the screen is locked');
       let r;
       try { r = await desk.wake(h, msg, marker(w)); }
       catch (e) {
         // the window way did not work (app would not open, wrong thread showing, helper stuck…): Codex can still be
-        // resumed by its id in the background; a Claude Desktop chat is handed over while the owner is away.
-        // Never when the AI is busy there or the owner is typing in it.
+        // resumed by its id in the background. Never when the AI is busy there or the owner is typing in it.
         if (['busy', 'owner_draft'].includes(e.code)) throw e;
         if (bg) return deliverHeadless(w, 'the app window did not work: ' + e.message);
         if (canHand && away()) return handOver(w, 'the Claude Desktop window could not be used: ' + e.message);
+        if (locked) throw Object.assign(new Error(`the screen is locked and the ${desk.LABEL[h.app]} window could not be used (${e.message}) — MiniNet tries again until it is unlocked`), { code: 'locked', soft: true });
         throw e;
       }
       const where = `${desk.LABEL[h.app]} conversation "${r.title || h.title || h.id}"`;
@@ -487,7 +484,7 @@ function install(TOOLS, x) {
     describeReach: who => 'MiniNet will wake you ' + describeChannel(channelFor(who)),
     describeHome: home => describeChannel({ kind: 'desktop', home }),
     cancel: id => TOOLS.wake_cancel.run({ wake_up: id }, 'owner'),
-    status: () => ({ waiting: watches.filter(w => ['watching', 'working', 'retry', 'waking'].includes(w.status)).length, background: headless.running(), recent: watches.slice(-8).reverse().map(w => ({ id: w.id, by: w.by, status: w.status, happened: w.happened || null, how: w.how || null, answer: w.answer || null, reply: w.reply ? w.reply.slice(0, 200) : null, at: w.wokeAt || w.firedAt || w.t })) }),
+    status: () => ({ claudeChats: watches.filter(w => ['watching', 'working', 'retry', 'waking'].includes(w.status) && w.channel && w.channel.home && w.channel.home.app === 'claude').length, waiting: watches.filter(w => ['watching', 'working', 'retry', 'waking'].includes(w.status)).length, background: headless.running(), recent: watches.slice(-8).reverse().map(w => ({ id: w.id, by: w.by, status: w.status, happened: w.happened || null, how: w.how || null, answer: w.answer || null, reply: w.reply ? w.reply.slice(0, 200) : null, at: w.wokeAt || w.firedAt || w.t })) }),
     _test: { tick, watches: () => watches, channelFor, message, continued, homes: () => homes }
   };
 }

@@ -808,11 +808,11 @@ function keepAwake() {
   const want = link || work, why = link ? 'link on, plugged in' : 'away mode: an AI is working';
   if (want && awake.id == null) { awake.id = powerSaveBlocker.start('prevent-app-suspension'); awake.why = why; tunnelLog('keeping the laptop awake (' + why + ')'); }
   if (!want && awake.id != null) { try { powerSaveBlocker.stop(awake.id); } catch {} awake.id = null; tunnelLog('laptop may sleep again'); }
-  // a Claude Desktop chat can only be woken through its window, and Windows locks when the screen turns off: while such
-  // work is waiting and Claude Code cannot take it over in the background, the screen is kept on so it never locks
+  // a Claude Desktop chat is woken by writing in its window, and Windows locks when the screen turns off: in away mode,
+  // while a Claude chat has a mission or a wake-up waiting, the screen is kept on so it never locks
   let screen = false;
-  if (away.on && (ac || away.battery)) { try { screen = agent.awayStatus().missions.some(m => m.home && m.home.app === 'claude') && !require('./headless-wake').can({ app: 'claude-code' }); } catch {} }
-  if (screen && awake.screen == null) { awake.screen = powerSaveBlocker.start('prevent-display-sleep'); tunnelLog('keeping the screen on (a Claude Desktop chat has a mission; Claude Code is not signed in)'); }
+  if (away.on && (ac || away.battery)) { try { const st = agent.awayStatus(); screen = st.missions.some(m => m.home && m.home.app === 'claude') || st.claudeChats > 0; } catch {} }
+  if (screen && awake.screen == null) { awake.screen = powerSaveBlocker.start('prevent-display-sleep'); tunnelLog('keeping the screen on (away mode: a Claude Desktop chat has work, so MiniNet must be able to write in it)'); }
   if (!screen && awake.screen != null) { try { powerSaveBlocker.stop(awake.screen); } catch {} awake.screen = null; tunnelLog('the screen may turn off again'); }
 }
 /* ---------- away mode: MiniNet keeps the AIs working while the owner is away ---------- */

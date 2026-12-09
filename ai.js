@@ -626,10 +626,6 @@ async function renderAgents(body) {
   body.querySelectorAll('.cxseg [data-mode]').forEach(b => b.onclick = async () => { await window.app.agentConfig({ mode: b.dataset.mode }); toast(b.dataset.mode === 'auto' ? 'Connected AIs can work straight away' : 'AIs will ask you once before they start'); showPanel('agents'); });
   if ($('#cxPause')) $('#cxPause').onclick = () => { window.app.agentPause(!c.paused); setTimeout(() => showPanel('agents'), 300); };
   if ($('#cxAway')) $('#cxAway').onchange = async e => { const r = await window.app.away('set', { on: e.target.checked }); toast(r.on ? 'Away mode on — your AIs keep working while you are gone' : 'Away mode off'); showPanel('agents'); };
-  if ($('#cxClaudeIn')) $('#cxClaudeIn').onclick = async () => {
-    await window.app.away('claude-login'); toast('Claude\'s sign-in opened — approve it in your browser, then come back here');
-    let n = 0; const t = setInterval(async () => { const r = await window.app.away('claude-check').catch(() => null); if ((r && r.claude && r.claude.signedIn) || ++n > 40) { clearInterval(t); if (r && r.claude && r.claude.signedIn) toast('Claude is signed in ✓ — it can work in the background now'); showPanel('agents'); } }, 6000);
-  };
   if ($('#cxAwayBat')) $('#cxAwayBat').onchange = async e => { await window.app.away('set', { battery: e.target.checked }); showPanel('agents'); };
   const act = async (id, op) => {
     const a = apps.find(x => x.id === id);
@@ -657,11 +653,10 @@ function awayCard(a) {
   const recent = (a.recent || []).filter(w => w.how || w.happened).slice(0, 3).map(w => `<div class="cxw"><b>${esc(w.by)}</b> ${esc(w.status === 'woke' ? (w.answer === 'answered' ? 'woke and answered' : 'woken') : w.status.replace(/_/g, ' '))} <small>${ago(w.at)}${w.reply ? ' — ' + esc(w.reply.slice(0, 90)) : w.happened ? ' — ' + esc(w.happened.slice(0, 90)) : ''}</small></div>`).join('');
   return `<div class="cxaway ${a.on ? 'live' : ''}">
     <label class="cxsw"><span><b>🌙 While you're away</b><small>${esc(line)}</small></span><input type="checkbox" class="tog" id="cxAway" ${a.on ? 'checked' : ''}></label>
-    <small class="cxawh">Keeps your AIs working on their missions for days: MiniNet starts with Windows, reopens if it closes, keeps the laptop awake while an AI has work, and wakes Codex in the background even when the screen is locked.</small>
+    <small class="cxawh">Keeps your AIs working on their missions for days: MiniNet starts with Windows, reopens if it closes, keeps the laptop awake while an AI has work, wakes Codex in the background, and keeps the screen on so MiniNet can always write the wake-up into your Claude chat.</small>
     ${a.on ? `<label class="cxbat"><input type="checkbox" id="cxAwayBat" ${a.battery ? 'checked' : ''}> Keep working on battery too${a.onBattery ? ' (on battery now)' : ''}</label>` : ''}
     ${a.on ? `<div class="cxwho"><div><b>Codex</b> <small>${a.codex ? '<span class="ok">● works in the background</span>' : 'not found on this computer'}</small></div>
-      <div><b>Claude</b> <small>${!a.claude || !a.claude.found ? 'Claude Desktop not found' : a.claude.signedIn ? '<span class="ok">● works in the background</span> — Claude Code takes over a Claude Desktop chat\'s mission when the screen is locked' : 'needs one sign-in to work in the background' + (a.screenOn ? ' — until then the screen stays on so it never locks' : '')}</small>
-      ${a.claude && a.claude.found && !a.claude.signedIn ? '<button class="btn sm sun" id="cxClaudeIn">Sign in once</button>' : ''}</div></div>` : ''}
+      <div><b>Claude</b> <small>${!a.claude || !a.claude.found ? 'Claude Desktop not found' : '<span class="ok">● wakes in its own chat</span> — ' + (a.screenOn ? 'the screen is kept on now so Windows does not lock' : 'the screen is kept on while a Claude chat has work, so Windows does not lock')}</small></div></div>` : ''}
     ${a.on && recent ? `<div class="cxwl">${recent}</div>` : ''}
   </div>`;
 }
