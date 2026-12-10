@@ -131,7 +131,7 @@ function allowedFor(identity, url) {
 /* ================= locks, taint and the output scrubber ================= */
 const locks = new Map();      // webContents id -> site being signed in
 const tainted = new Map();    // webContents id -> site (page kept the same document after a password went in)
-const CODE_TOOLS = new Set(['run_js', 'run_skill', 'save_skill', 'save_extension', 'toggle_extension', 'delete_extension', 'upload_file', 'download']);
+const CODE_TOOLS = new Set(['run_js', 'run_skill', 'save_skill', 'save_extension', 'toggle_extension', 'delete_extension', 'upload_file', 'download', 'manage_download']);
 const PIXEL_TOOLS = new Set(['screenshot', 'read_screen']);
 const OK_WHILE_LOCKED = new Set(['list_tabs', 'wake_list', 'ask_user', 'show_message', 'speak', 'request_permission', 'identities', 'list_accounts', 'check_helpers', 'mission_report', 'list_skills', 'list_extensions', 'list_downloads']);
 const navCount = new Map();  // webContents id -> how many new pages (documents) it has loaded

@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const { webContents, nativeImage, app: eApp, session: eSession } = require('electron');
 const ext = require('./extensions');
+const dlm = require('./downloads');
 const biz = require('./business');
 const identity = require('./identity');
 
@@ -552,11 +553,12 @@ const TOOLS = {
     }
   },
   list_downloads: {
-    description: 'List the newest files in the user\'s Downloads folder (name, size, date). Only this folder can be used with upload_file.',
+    description: 'List the newest files in the user\'s Downloads folder (name, size, date) and the downloads running now. Only this folder can be used with upload_file. To pause, resume, cancel, open/install or delete, use manage_download.',
     schema: {}, run: async () => {
+      const liveNow = dlm.list().downloads.filter(d => d.status !== 'completed');
       const dir = eApp.getPath('downloads');
       const items = fs.readdirSync(dir).map(n => { try { const st = fs.statSync(path.join(dir, n)); return st.isFile() ? { name: n, size_kb: Math.round(st.size / 1024), modified: st.mtime.toISOString() } : null; } catch { return null; } }).filter(Boolean).sort((a, b) => b.modified.localeCompare(a.modified)).slice(0, 40);
-      return text(items.length ? items : 'The Downloads folder is empty.');
+      return text(liveNow.length ? { downloading_now: liveNow, files: items } : (items.length ? items : 'The Downloads folder is empty.'));
     }
   },
   upload_file: {
@@ -584,6 +586,36 @@ const TOOLS = {
     description: 'Download a file from a link into the user\'s Downloads folder.',
     schema: { url: { type: 'string' }, ...TAB }, required: ['url'],
     run: async a => { const { wc } = await tabWC(a.tab); wc.downloadURL(checkNavUrl(a.url)); return text('download started — it will appear in the Downloads panel'); }
+  },
+  manage_download: {
+    description: 'Manage downloads and files in the user\'s Downloads folder. action: "list" (live downloads with id, status, progress, plus the files in the folder), "pause", "resume", "cancel", "retry" (start a stopped download again), "open" (open a file with its normal app; for a program or installer like .exe/.msi this RUNS it — the owner gets an Allow/Cancel box on screen first), "install" (same as open, for setup files), or "delete" (moves the file to the Recycle Bin so the owner can restore it; a running download is cancelled first). Name the download by its id or file name (part of the name works). Saved passwords (the vault) are never reachable through this.',
+    schema: { action: { type: 'string', enum: ['list', 'pause', 'resume', 'cancel', 'retry', 'open', 'install', 'delete'] }, file: { type: 'string', description: 'Download id or file name in the Downloads folder (not needed for list)' } },
+    required: ['action'], level: 'browser',
+    run: async (a, client) => {
+      const act = String(a.action || '').toLowerCase();
+      if (act !== 'list' && !a.file) throw new Error('Say which download: give its id or file name (use action "list" first).');
+      const r = await dlm.control(a.file, act, prettyClient(client || 'An AI'));
+      if (act !== 'list') biz.audit(client || 'agent', 'download', `${act} ${a.file}`);
+      return text(r);
+    }
+  },
+  browser_data: {
+    description: 'Read or change the browser\'s own parts: bookmarks, history and settings (never saved passwords — the vault is off limits). area "bookmarks": op list | add (url, title) | remove (url). area "history": op search (query; empty = newest) | delete (url: remove one page) | clear (wipes all history — the owner must approve on screen). area "settings": op get | set (key, value); keys: theme, engine (search engine), home ("start", "mininet" or "custom" with homeUrl), homeUrl, startup ("restore" or "home"), adblock (true/false), datasaver (true/false), sleepAfter (minutes: 0, 10, 30, 60), followAI (true/false), bookbar (true/false), sidebar (true/false).',
+    schema: { area: { type: 'string', enum: ['bookmarks', 'history', 'settings'] }, op: { type: 'string' }, url: { type: 'string' }, title: { type: 'string' }, query: { type: 'string' }, key: { type: 'string' }, value: {} },
+    required: ['area', 'op'], level: 'browser',
+    run: async (a, client) => {
+      const area = String(a.area), op = String(a.op).toLowerCase();
+      if (area === 'history' && op === 'clear') {
+        const { dialog, BrowserWindow } = require('electron');
+        const w = BrowserWindow.getAllWindows()[0];
+        const r = await dialog.showMessageBox(w || undefined, { type: 'warning', buttons: ['Keep my history', 'Clear it'], defaultId: 0, cancelId: 0, noLink: true,
+          title: 'Clear history?', message: `${prettyClient(client || 'An AI')} wants to clear all your browsing history.`, detail: 'This removes every page from the History list. Your sign-ins and saved passwords are not touched.' });
+        if (r.response !== 1) return text({ cleared: false, note: 'The owner said no — history was kept.' });
+      }
+      const r = await shellReq('browser-data', { area, op, url: a.url, title: a.title, query: a.query, key: a.key, value: a.value });
+      if (!['list', 'search', 'get'].includes(op)) biz.audit(client || 'agent', 'browser', `${area} ${op} ${a.url || a.key || ''}`);
+      return text(r);
+    }
   },
   speak: {
     description: 'Say something out loud to the user with the computer\'s voice.',
@@ -636,7 +668,7 @@ const TOOLS = {
 let missionsDir = '';
 const missions = new Map();          // id -> mission
 const activeMission = new Map();     // client -> mission id
-const ACTION_TOOLS = new Set(['drag', 'upload_file', 'open_tab', 'navigate', 'go_back', 'go_forward', 'reload', 'click', 'type', 'select_option', 'press_key', 'scroll', 'hover', 'run_js', 'download', 'save_extension', 'toggle_extension', 'delete_extension', 'close_tab', 'close_other_tabs', 'switch_tab']);
+const ACTION_TOOLS = new Set(['drag', 'upload_file', 'open_tab', 'navigate', 'go_back', 'go_forward', 'reload', 'click', 'type', 'select_option', 'press_key', 'scroll', 'hover', 'run_js', 'download', 'save_extension', 'toggle_extension', 'delete_extension', 'close_tab', 'close_other_tabs', 'switch_tab', 'manage_download', 'browser_data']);
 const SHOT_TOOLS = new Set(['open_tab', 'navigate', 'go_back', 'go_forward', 'click', 'type', 'select_option', 'press_key']);
 function missionInit(userData) {
   missionsDir = path.join(userData, 'missions');
@@ -1286,7 +1318,7 @@ When you work out how to do something on a site, save it with save_skill (it is 
 // OpenAPI description so ChatGPT custom GPTs (Actions) and other tool-calling AIs can use the browser too
 let publicUrl = null;
 function setPublicUrl(u) { publicUrl = u || null; }
-const OPENAPI_SKIP = new Set(['mission_note', 'mission_report', 'get_extension', 'toggle_extension', 'delete_extension', 'hover', 'go_forward', 'stop_helper', 'speak', 'list_downloads', 'answer_dialog']);  // ChatGPT Actions allow 30
+const OPENAPI_SKIP = new Set(['mission_note', 'mission_report', 'get_extension', 'toggle_extension', 'delete_extension', 'hover', 'go_forward', 'stop_helper', 'speak', 'list_downloads', 'answer_dialog', 'manage_download', 'browser_data']);  // ChatGPT Actions allow 30
 function openApi(token) {
   const base = (publicUrl || `http://127.0.0.1:${cfg.port}`) + (token ? '/t/' + token : '');
   const paths = {};

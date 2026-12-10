@@ -129,6 +129,21 @@ function uniqueDownloadPath(name) {
   return p;
 }
 const RUNNABLE = /\.(exe|msi|msix|appx|bat|cmd|com|scr|pif|cpl|msc|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|lnk|url|reg|jar|iso|img|vhdx?|app|pkg|dmg|command|tool|workflow|sh|bash|zsh|run|appimage|deb|rpm)$/i;
+const dlm = require('./downloads');
+const dlSend = new Map();   // download id -> re-send its state to the Downloads panel
+async function confirmRunFile(p, who) {
+  const r = await dialog.showMessageBox(win || undefined, { type: 'warning', buttons: ['Cancel', 'Run it'], defaultId: 0, cancelId: 0, noLink: true,
+    title: 'Run this file?', message: `${who && who !== 'you' ? who + ' wants to run' : 'Run'} "${path.basename(p)}"?`, detail: 'It is a program or installer and can change your computer. Only run it if you trust where it came from.' });
+  return r.response === 1;
+}
+dlm.setHooks({
+  downloadsDir: () => app.getPath('downloads'),
+  confirmRun: async (p, who) => { if (win) { if (win.isMinimized()) win.restore(); win.flashFrame(true); } return confirmRunFile(p, who); },
+  openPath: p => shell.openPath(p),
+  trash: p => shell.trashItem(p),
+  changed: id => { const f = dlSend.get(id); if (f) f(); },
+  removed: r => { if (r.id) dlSend.delete(r.id); if (win) win.webContents.send('download-removed', r); }
+});
 function inDownloads(p) {
   try { const d = fs.realpathSync(app.getPath('downloads')); const r = fs.realpathSync(String(p)); return r === d || r.startsWith(d + path.sep); } catch { return false; }
 }
@@ -236,10 +251,13 @@ function setupSession() {
     const id = Date.now() + Math.random().toString(36).slice(2, 6);
     item.setSavePath(uniqueDownloadPath(item.getFilename()));
     item.once('done', () => reservedDownloads.delete(item.getSavePath()));
+    dlm.track(id, item, ses);
     const send = (status) => win && win.webContents.send('download', {
-      id, name: item.getFilename(), path: item.getSavePath(), url: item.getURL(),
-      received: item.getReceivedBytes(), total: item.getTotalBytes(), status
+      id, name: path.basename(item.getSavePath()), path: item.getSavePath(), url: item.getURL(),
+      received: item.getReceivedBytes(), total: item.getTotalBytes(),
+      status: status === 'progressing' && item.isPaused() ? 'paused' : status, canResume: item.canResume()
     });
+    dlSend.set(id, () => { try { send(item.getState()); } catch {} });
     send('progressing');
     item.on('updated', (ev, st) => send(st === 'interrupted' ? 'interrupted' : 'progressing'));
     item.once('done', (ev, st) => send(st));
@@ -657,13 +675,19 @@ ipcMain.on('settings', (e, s) => { Object.assign(state, s); });
 // The Downloads list can only open files in the Downloads folder, and asks before starting a program or script
 ipcMain.on('open-path', async (e, p) => {
   if (!inDownloads(p)) { startLog('refused to open a path outside Downloads: ' + p); return; }
-  if (RUNNABLE.test(String(p))) {
-    const r = await dialog.showMessageBox(win || undefined, { type: 'warning', buttons: ['Cancel', 'Run it'], defaultId: 0, cancelId: 0, noLink: true,
-      title: 'Run this file?', message: `"${path.basename(p)}" is a program or script.`, detail: 'It can change your computer. Only run it if you trust where it came from — an AI or a website may have downloaded it.' });
-    if (r.response !== 1) return;
-  }
+  if (RUNNABLE.test(String(p)) && !(await confirmRunFile(p, 'you'))) return;
   shell.openPath(p);
 });
+// the Downloads panel's own buttons: pause / resume / cancel / retry / delete
+ipcMain.handle('dl-control', async (e, { id, path: p, action }) => {
+  try { return { ok: true, result: await dlm.control(id || p, action, 'you') }; }
+  catch (err) {
+    // a download from an earlier run (not live any more): delete still works on the file, retry needs its web address
+    if (action === 'delete' && p && inDownloads(p)) { try { await shell.trashItem(p); win && win.webContents.send('download-removed', { id, path: p }); return { ok: true }; } catch (e2) { return { ok: false, error: e2.message }; } }
+    return { ok: false, error: err.message };
+  }
+});
+ipcMain.handle('dl-retry-url', async (e, u) => { if (!/^https?:/i.test(String(u))) return false; session.fromPartition(PARTITION).downloadURL(u); return true; });
 ipcMain.on('show-item', (e, p) => { if (inDownloads(p)) shell.showItemInFolder(p); });
 ipcMain.on('open-external', (e, u) => { if (/^https?:/i.test(u)) shell.openExternal(u); });
 ipcMain.handle('clear-data', async (e, what) => {

@@ -1,5 +1,19 @@
 # What's new in MiniNet Browser
 
+## 1.28.0 — AIs can manage your downloads and the browser's own settings
+
+**Downloads**
+- AIs can list, pause, resume, cancel and retry downloads, open files, and install programs. Before any program or installer runs, you get a "Run it?" box and decide.
+- AIs can delete downloaded files. Deleted files go to the Recycle Bin, so you can always get them back.
+- The Downloads panel has its own Pause, Resume, Cancel, Retry and Delete buttons.
+- Downloads cut off by closing the browser now show as "Stopped · Retry" instead of being stuck at the same size forever.
+- The same file is never listed twice, and each row shows the real file name (for example "GeminiSetup (1).exe").
+
+**The rest of the browser**
+- AIs can read and change bookmarks, search or remove history pages, and change settings (theme, search engine, home page, ad blocker, data saver, tab sleeping and more).
+- Clearing all history asks you first.
+- Saved passwords (the vault) stay completely off limits to AIs.
+
 ## 1.19.0 — Safer browsing
 
 Your AI can still do everything it did before. This update protects you from hackers and leaks.

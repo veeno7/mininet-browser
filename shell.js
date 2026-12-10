@@ -33,6 +33,10 @@ if (!load('sideV3', false)) { [['https://flow.google.com/', 'Google Flow']].forE
 if (!load('sideV2', false)) { [['https://www.capcut.com/my-edit', 'CapCut'], ['https://www.instagram.com/', 'Instagram'], ['https://www.facebook.com/', 'Facebook'], ['https://github.com/', 'GitHub']].forEach(([url, title]) => { if (!sideSites.some(s => s.title === title)) sideSites.push({ url, title }); }); store('sideSites', sideSites); store('sideV2', true); }
 let history = load('history', []);
 let downloads = load('downloads', []);
+// downloads still "progressing" from an earlier run can't be running any more: show them as interrupted (Retry starts them again);
+// one row per saved file — the same file never shows twice
+downloads = downloads.map(d => d.status === 'progressing' || d.status === 'paused' ? { ...d, status: 'interrupted', stale: true } : d)
+  .filter((d, i, a) => a.findIndex(x => (x.path && x.path === d.path) || x.id === d.id) === i);
 const blocked = { ad: 0, data: 0 };
 function saveSettings() { store('settings', settings); window.app.settings({ adblock: settings.adblock, datasaver: settings.datasaver }); applySettings(); }
 
@@ -380,6 +384,18 @@ window.app.on('download', d => {
   $('#dlDot').style.display = downloads.some(x => x.status === 'progressing') ? 'block' : 'none';
   if (panelOpen === 'downloads') showPanel('downloads');
 });
+window.app.on('download-removed', r => {
+  downloads = downloads.filter(d => !(r.id && d.id === r.id) && !(r.path && d.path === r.path));
+  store('downloads', downloads.slice(0, 200));
+  $('#dlDot').style.display = downloads.some(x => x.status === 'progressing') ? 'block' : 'none';
+  if (panelOpen === 'downloads') showPanel('downloads');
+});
+async function dlAct(d, action) {
+  if (action === 'retry' && d.stale) { if (await window.app.dlRetryUrl(d.url)) { downloads = downloads.filter(x => x !== d); store('downloads', downloads); showPanel('downloads'); } else toast("Can't start this one again — no web address"); return; }
+  const r = await window.app.dlControl(d.stale ? null : d.id, d.path, action);
+  if (!r.ok) toast(r.error);
+  else if (action === 'delete') toast('Moved ' + (d.name || 'the file') + ' to the Recycle Bin');
+}
 $('#bDl').onclick = () => togglePanel('downloads');
 function fmtBytes(n) { if (!n) return '0 B'; const u = ['B', 'KB', 'MB', 'GB']; let i = 0; while (n >= 1024 && i < 3) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + ' ' + u[i]; }
 
@@ -429,14 +445,35 @@ function showPanel(name) {
     $('#hClear').onclick = () => { if (confirm('Clear all browsing history?')) { history = []; store('history', []); showPanel('history'); toast('History cleared'); } };
   }
   if (name === 'downloads') {
-    body.innerHTML = (downloads.length ? downloads.map((d, i) => `<div class="pi" data-i="${i}"><div class="tx"><div>${esc(d.name)}</div>
-      <small>${d.status === 'progressing' ? fmtBytes(d.received) + ' of ' + fmtBytes(d.total) : d.status === 'completed' ? fmtBytes(d.total) + ' · click to open' : esc(d.status)}</small>
-      ${d.status === 'progressing' ? `<div class="bar"><b style="width:${d.total ? Math.round(d.received / d.total * 100) : 30}%"></b></div>` : ''}</div>
-      ${d.status === 'completed' ? `<button class="ic sm" data-folder="${i}" title="Show in folder"><svg viewBox="0 0 24 24"><path d="M3 7h6l2 2h10v10H3z"/></svg></button>` : ''}</div>`).join('') :
+    const IC = {
+      pause: '<path d="M9 6v12M15 6v12"/>', resume: '<path d="M8 5l11 7-11 7z"/>', cancel: '<path d="M7 7l10 10M17 7L7 17"/>',
+      retry: '<path d="M4 12a8 8 0 1 0 3-6.2M4 4v4h4"/>', delete: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>', folder: '<path d="M3 7h6l2 2h10v10H3z"/>'
+    };
+    const btn = (act, i, title) => `<button class="ic sm" data-act="${act}" data-i="${i}" title="${title}"><svg viewBox="0 0 24 24">${IC[act]}</svg></button>`;
+    const line = d => d.status === 'progressing' ? fmtBytes(d.received) + ' of ' + fmtBytes(d.total)
+      : d.status === 'paused' ? 'Paused · ' + fmtBytes(d.received) + ' of ' + fmtBytes(d.total)
+      : d.status === 'completed' ? fmtBytes(d.total) + ' · click to open'
+      : d.status === 'interrupted' ? 'Stopped' + (d.received ? ' at ' + fmtBytes(d.received) : '') + ' · Retry to start again'
+      : d.status === 'cancelled' ? 'Cancelled' : esc(d.status);
+    body.innerHTML = (downloads.length ? downloads.map((d, i) => {
+      const running = d.status === 'progressing' || d.status === 'paused';
+      const acts = d.status === 'progressing' ? btn('pause', i, 'Pause') + btn('cancel', i, 'Cancel')
+        : d.status === 'paused' ? btn('resume', i, 'Resume') + btn('cancel', i, 'Cancel')
+        : d.status === 'completed' ? btn('folder', i, 'Show in folder') + btn('delete', i, 'Delete file (to Recycle Bin)')
+        : (d.url ? btn(d.status === 'interrupted' && d.canResume && !d.stale ? 'resume' : 'retry', i, 'Download again') : '') + btn('delete', i, 'Remove');
+      const shown = d.path ? String(d.path).split(/[\\/]/).pop() : d.name;
+      return `<div class="pi" data-i="${i}"><div class="tx"><div>${esc(shown)}</div><small>${line(d)}</small>
+      ${running ? `<div class="bar"><b style="width:${d.total ? Math.round(d.received / d.total * 100) : 30}%"></b></div>` : ''}</div>${acts}</div>`;
+    }).join('') :
       '<p style="color:var(--dim)">Files you download will show up here. They are saved to your Downloads folder.</p>') +
-      (downloads.length ? '<button class="btn wide" id="dClear">Clear list</button>' : '');
-    body.querySelectorAll('.pi').forEach(el => el.onclick = e => { const d = downloads[+el.dataset.i]; if (e.target.closest('[data-folder]')) return window.app.showItem(d.path); if (d.status === 'completed') window.app.openPath(d.path); });
-    const c = $('#dClear'); if (c) c.onclick = () => { downloads = downloads.filter(d => d.status === 'progressing'); store('downloads', downloads); showPanel('downloads'); };
+      (downloads.length ? '<button class="btn wide" id="dClear">Clear finished from the list</button>' : '');
+    body.querySelectorAll('[data-act]').forEach(b => b.onclick = e => { e.stopPropagation(); const d = downloads[+b.dataset.i]; if (!d) return;
+      if (b.dataset.act === 'folder') return window.app.showItem(d.path);
+      if (b.dataset.act === 'delete' && !d.path) { downloads.splice(+b.dataset.i, 1); store('downloads', downloads); return showPanel('downloads'); }
+      if (b.dataset.act === 'delete' && d.status !== 'completed') { downloads.splice(+b.dataset.i, 1); store('downloads', downloads); showPanel('downloads'); if (d.stale || d.status === 'cancelled') return; }
+      dlAct(d, b.dataset.act); });
+    body.querySelectorAll('.pi').forEach(el => el.onclick = e => { if (e.target.closest('button')) return; const d = downloads[+el.dataset.i]; if (d && d.status === 'completed') window.app.openPath(d.path); });
+    const c = $('#dClear'); if (c) c.onclick = () => { downloads = downloads.filter(d => d.status === 'progressing' || d.status === 'paused'); store('downloads', downloads); showPanel('downloads'); };
   }
   if (name === 'settings') {
     body.innerHTML = `
@@ -642,6 +679,32 @@ const AGENT_OPS = {
   activate: ({ id }) => { const t = tabs.find(x => x.id === id); if (!t) throw new Error('No such tab'); activate(t); return true; },
   close: ({ id }) => { const t = tabs.find(x => x.id === id); if (!t) throw new Error('No such tab'); closeTab(t); return true; },
   speak: ({ text }) => { speak(text); return true; },
+  'browser-data': ({ area, op, url, title, query, key, value }) => {
+    const SET_KEYS = { theme: v => THEMES[v] ? v : null, engine: v => ENGINES[v] ? v : null, home: v => ['start', 'mininet', 'custom'].includes(v) ? v : null,
+      homeUrl: v => String(v || '').trim().slice(0, 300), startup: v => ['restore', 'home'].includes(v) ? v : null, adblock: v => !!(v === true || v === 'true'),
+      datasaver: v => !!(v === true || v === 'true'), sleepAfter: v => [0, 10, 30, 60].includes(+v) ? +v : null, followAI: v => !!(v === true || v === 'true'),
+      bookbar: v => !!(v === true || v === 'true'), sidebar: v => !!(v === true || v === 'true') };
+    if (area === 'bookmarks') {
+      if (op === 'list') return bookmarks.map(b => ({ title: b.title, url: b.url }));
+      if (op === 'add') { if (!url) throw new Error('Give the url to bookmark'); const u = resolve(url); if (!bookmarks.some(b => b.url === u)) bookmarks.unshift({ url: u, title: title || display(u) }); storeBookmarks(); return { added: u }; }
+      if (op === 'remove') { const n = bookmarks.length; bookmarks = bookmarks.filter(b => b.url !== url && b.url !== resolve(url || '')); storeBookmarks(); return { removed: n - bookmarks.length }; }
+    }
+    if (area === 'history') {
+      if (op === 'search') { const q = String(query || '').toLowerCase(); return history.filter(h => !q || (h.title || '').toLowerCase().includes(q) || String(h.url).toLowerCase().includes(q)).slice(0, 50).map(h => ({ title: h.title, url: h.url, at: new Date(h.t).toISOString() })); }
+      if (op === 'delete') { const n = history.length; history = history.filter(h => h.url !== url); storeHistory(); if (panelOpen === 'history') showPanel('history'); return { removed: n - history.length }; }
+      if (op === 'clear') { history = []; storeHistory(); if (panelOpen === 'history') showPanel('history'); toast('History cleared'); return { cleared: true }; }
+    }
+    if (area === 'settings') {
+      if (op === 'get') { const o = {}; Object.keys(SET_KEYS).forEach(k => o[k] = settings[k]); return o; }
+      if (op === 'set') {
+        if (!SET_KEYS[key]) throw new Error('Unknown setting. Allowed: ' + Object.keys(SET_KEYS).join(', '));
+        const v = SET_KEYS[key](value); if (v === null) throw new Error('That value is not allowed for ' + key);
+        settings[key] = v; saveSettings(); if (panelOpen === 'settings') showPanel('settings'); toast('Setting changed by an AI: ' + key);
+        return { [key]: v };
+      }
+    }
+    throw new Error('Unknown area/op');
+  },
   toast: ({ text }) => { toast(text); return true; },
   'extensions-changed': ({ reload, matches }) => {
     if (panelOpen === 'extensions') showPanel('extensions');

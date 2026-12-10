@@ -5,6 +5,8 @@ contextBridge.exposeInMainWorld('app', {
   settings: (s) => ipcRenderer.send('settings', s),
   openPath: (p) => ipcRenderer.send('open-path', p),
   showItem: (p) => ipcRenderer.send('show-item', p),
+  dlControl: (id, p, action) => ipcRenderer.invoke('dl-control', { id, path: p, action }),
+  dlRetryUrl: (u) => ipcRenderer.invoke('dl-retry-url', u),
   openExternal: (u) => ipcRenderer.send('open-external', u),
   clearData: (what) => ipcRenderer.invoke('clear-data', what),
   version: () => ipcRenderer.invoke('version'),
