@@ -449,7 +449,7 @@ function install(TOOLS, h) {
         rect = { x: Math.floor(r.x * z), y: Math.floor(r.y * z), width: Math.max(1, Math.ceil(r.w * z)), height: Math.max(1, Math.ceil(r.h * z)) };
         await sleep(100);
       }
-      let img = rect ? await wc.capturePage(rect) : await wc.capturePage();
+      let img = await Promise.race([rect ? wc.capturePage(rect) : wc.capturePage(), new Promise((_, no) => setTimeout(() => no(new Error('Could not take a picture of this tab in time (it may be hidden or still loading).')), 10000))]);
       if (img.isEmpty()) throw new Error('Could not take a picture of this tab (it may be hidden or still loading).');
       const areaCss = rect ? rect.width : cssW;            // width of the area in click coordinates
       const targetW = Math.max(200, Math.min(2600, areaCss * 2));   // bigger picture = better OCR on small text

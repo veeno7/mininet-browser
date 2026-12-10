@@ -51,10 +51,11 @@ const PAGES = {
       c.addEventListener('dragover',e=>e.preventDefault());c.addEventListener('drop',e=>{e.preventDefault();if(src&&src!==c&&e.dataTransfer.getData('text/plain')===src.id){const t=src.innerHTML;src.innerHTML=c.innerHTML;c.innerHTML=t;}});}
       const bx=document.getElementById('box');let d=null;bx.addEventListener('mousedown',e=>{d={x:e.clientX-bx.offsetLeft,y:e.clientY-bx.offsetTop};});
       addEventListener('mousemove',e=>{if(d){bx.style.left=(e.clientX-d.x)+'px';bx.style.top=(e.clientY-d.y)+'px';}});addEventListener('mouseup',()=>d=null);</script>`,
+  '/forever.html': `<!doctype html><title>Clock 10:55</title><p>a page that never stops loading</p><img src="/never">`,
   '/spa.html': `<!doctype html><title>spa</title><div id=app><h2>Sign up</h2><input id=em value="a@b.c"><button id=go onclick="document.getElementById('go').textContent='…';fetch('/slow-api').then(r=>r.text()).then(t=>{document.getElementById('app').innerHTML='<h2>Enter the confirmation code</h2><input id=code placeholder=Code>';})">Submit</button></div>`,
   '/canvas.html': `<!doctype html><title>canvas</title><canvas id=c width=600 height=200></canvas><script>const g=document.getElementById('c').getContext('2d');g.font='30px sans-serif';g.fillText('Export video',40,80);</script>`
 };
-const srv = http.createServer((req, res) => { if (req.url.startsWith('/slow-api')) return setTimeout(() => { res.writeHead(200); res.end('ok'); }, 2500); const b = PAGES[req.url.split('?')[0]]; res.writeHead(b ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(b || 'nf'); }).listen(8899, '127.0.0.1');
+const srv = http.createServer((req, res) => { if (req.url.startsWith('/slow-api')) return setTimeout(() => { res.writeHead(200); res.end('ok'); }, 2500); if (req.url.startsWith('/never')) return; const b = PAGES[req.url.split('?')[0]]; res.writeHead(b ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(b || 'nf'); }).listen(8899, '127.0.0.1');
 const U = p => 'http://127.0.0.1:8899' + p;
 
 let TAB = null, sid = null;
@@ -114,6 +115,17 @@ app.whenReady().then(async () => {
     await pageJs(`document.getElementById('go').click(); return 1`);
     r = await call('wait_for', { settled: true, timeout: 15000 });
     ok('"page settled" waits for a request still waiting for its answer', /confirmation code/.test(await pageJs(`return document.body.innerText`)), r.t);
+
+    console.log('— pictures never hang (live: open_tab held 230 s by a mission evidence picture of a background tab)');
+    { const cap = require('./agent')._capture; const t0 = Date.now();
+      const r = await cap({ capturePage: () => new Promise(() => {}) }, null, 1500).then(() => 'resolved', e => e.code);
+      ok('a picture that never comes gives up after its time limit', r === 'capture_timeout' && Date.now() - t0 < 3000, r + ' ' + (Date.now() - t0) + 'ms'); }
+
+    { const ms = await call('mission_start', { goal: 'open a page that never stops loading', success_criteria: ['it opened'] });
+      const t0 = Date.now(); const o = await call('open_tab', { url: U('/forever.html'), background: true }); const took = Date.now() - t0;
+      ok('during a mission, open_tab of a background page that never stops loading comes back (no hang)', !o.err && /"opened"/.test(o.t) && took < 30000, took + 'ms ' + o.t.slice(0, 120));
+      const tabId = (o.t.match(/"opened":\s*(\d+)/) || [])[1]; if (tabId) await call('close_tab', { tab: +tabId });
+      await call('mission_finish', { summary: 'done', gave_up: true }); }
 
     console.log('— wait_for');
     await call('navigate', { url: U('/wait.html') });

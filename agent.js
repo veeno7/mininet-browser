@@ -88,6 +88,12 @@ async function waitLoad(wc, timeout = 15000, grace = 0) {
   await sleep(150);
 }
 function js(wc, code) { return wc.executeJavaScript(code, true); }
+// Electron's capturePage can wait forever for a tab that is hidden in the background or still loading (seen live on
+// Windows: open_tab held 230 s by its mission evidence picture) — every picture has a time limit
+function capture(wc, rect, ms = 6000) {
+  let t; const limit = new Promise((_, no) => { t = setTimeout(() => no(Object.assign(new Error('Could not take a picture of this tab in time (it may be hidden or still loading).'), { code: 'capture_timeout' })), ms); });
+  return Promise.race([rect ? wc.capturePage(rect) : wc.capturePage(), limit]).finally(() => clearTimeout(t));
+}
 
 const SNAPSHOT_JS = (maxEl, maxText, start = 1) => `(() => {
   if (innerWidth < 5 || innerHeight < 5) return null;
@@ -508,8 +514,8 @@ const TOOLS = {
     schema: { ...TAB, full_quality: { type: 'boolean' } },
     run: async a => {
       const { wc } = await tabWC(a.tab);
-      let img = await wc.capturePage();
-      if (img.isEmpty() || !img.getSize().width) { await shellReq('peek', { id: (await tabWC(a.tab)).tab.id }).catch(() => {}); await sleep(600); img = await wc.capturePage(); }
+      let img = await capture(wc).catch(() => null);
+      if (!img || img.isEmpty() || !img.getSize().width) { await shellReq('peek', { id: (await tabWC(a.tab)).tab.id }).catch(() => {}); await sleep(600); img = await capture(wc, null, 10000); }
       // resize to the page's own pixel grid so x/y read from the picture work directly with click/hover
       const vw = await js(wc, 'innerWidth').catch(() => 0);
       const cssW = vw ? Math.round(vw * wc.getZoomFactor()) : img.getSize().width;
@@ -667,7 +673,7 @@ async function pageState(tab) {
 }
 async function missionShot(m, wc, label) {
   try {
-    let img = await wc.capturePage(); if (img.getSize().width > 640) img = img.resize({ width: 640 });
+    let img = await capture(wc, null, 4000); if (img.getSize().width > 640) img = img.resize({ width: 640 });
     const file = `${m.id}-${String(m.steps.length).padStart(3, '0')}-${label}.jpg`;
     fs.writeFileSync(path.join(missionsDir, file), img.toJPEG(60));
     return file;
@@ -696,7 +702,9 @@ async function recordStep(m, name, args, run) {
     const txt = (r && r.content || []).filter(c => c.type === 'text').map(c => c.text).join(' ');
     step.result = txt.slice(0, 300);
     if (/"warning":/.test(txt)) step.warning = (txt.match(/"warning": "([^"]+)"/) || [])[1];
-    const after = await pageState(args && args.tab);
+    let afterTab = args && args.tab;
+    if (name === 'open_tab') { const mm = txt.match(/"opened":\s*(\d+)/); if (mm) afterTab = +mm[1]; }
+    const after = await pageState(afterTab);
     if (after) { step.after = { url: after.url, title: after.title }; if (SHOT_TOOLS.has(name)) step.shot = await missionShot(m, after.wc, name); }
     saveMission(m);
     return r;
@@ -1468,4 +1476,4 @@ function relayHello() {
   const tools = {}; for (const lv of Object.keys(LEVELS)) tools[lv] = toolList(lv);
   return { auth, tools, server: { serverInfo: { name: 'mininet-browser', title: 'MiniNet Browser', version: require('./package.json').version }, instructions: INSTRUCTIONS } };
 }
-module.exports = { setAway: on => { awayOn = !!on; }, setHandover: on => { handoverOn = !!on; }, awayStatus: () => ({ missions: [...missions.values()].filter(m => m.status === 'running').map(m => ({ id: m.id, client: m.client, goal: m.goal.slice(0, 160), handedOver: (m.notes || []).some(n => /^Handed over/.test(n.text)), proven: m.criteria.filter(c => c.status === 'pass').length, total: m.criteria.length, steps: m.steps.length, startedAt: m.startedAt, home: m.home ? { app: m.home.app, title: m.home.title } : null })), ...wake.status() }), _wake: wake, _tabWC: (t) => tabWC(t), relayHello, onConfigSaved, biz, googleIndexes, googleAccounts, init, listMissions, getMission, deleteMission, missionsDir: () => missionsDir, call, toolList, getConfig, setConfig, setPaused, getLog: () => log.slice(0, 100), INSTRUCTIONS, displayUrl, setPublicUrl, release, agentsSummary, pageDialog };
+module.exports = { _capture: capture, setAway: on => { awayOn = !!on; }, setHandover: on => { handoverOn = !!on; }, awayStatus: () => ({ missions: [...missions.values()].filter(m => m.status === 'running').map(m => ({ id: m.id, client: m.client, goal: m.goal.slice(0, 160), handedOver: (m.notes || []).some(n => /^Handed over/.test(n.text)), proven: m.criteria.filter(c => c.status === 'pass').length, total: m.criteria.length, steps: m.steps.length, startedAt: m.startedAt, home: m.home ? { app: m.home.app, title: m.home.title } : null })), ...wake.status() }), _wake: wake, _tabWC: (t) => tabWC(t), relayHello, onConfigSaved, biz, googleIndexes, googleAccounts, init, listMissions, getMission, deleteMission, missionsDir: () => missionsDir, call, toolList, getConfig, setConfig, setPaused, getLog: () => log.slice(0, 100), INSTRUCTIONS, displayUrl, setPublicUrl, release, agentsSummary, pageDialog };
