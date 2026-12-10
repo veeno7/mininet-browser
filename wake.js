@@ -164,6 +164,7 @@ function install(TOOLS, x) {
         if (locked) throw Object.assign(new Error(`the screen is locked and the ${desk.LABEL[h.app]} window could not be used (${e.message}) — MiniNet tries again until it is unlocked`), { code: 'locked', soft: true });
         throw e;
       }
+      if (h.fromSession) { homes[norm(w.by)] = h; for (const m of missions()) if (m.client === w.by && m.home && m.home.id === h.fromSession) Object.assign(m.home, { id: h.id, path: h.path, link: h.link, title: h.title }); save(); }
       const where = `${desk.LABEL[h.app]} conversation "${r.title || h.title || h.id}"`;
       watchAnswer(w, r);
       return r.already ? `the wake-up was already in the ${where} (sent before MiniNet restarted)` : `opened the ${where} in the app and sent the wake-up there`;

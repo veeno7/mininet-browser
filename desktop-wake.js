@@ -49,7 +49,9 @@ function start() {
   child.on('exit', () => { if (child === me) child = null; for (const [id, w] of waiting) { clearTimeout(w.timer); w.reject(new Error('the desktop helper stopped')); waiting.delete(id); } });
   child.on('error', () => {});
 }
+let askImpl = null;   // tests put a stand-in here
 function ask(cmd, args = {}, ms = 45000) {
+  if (askImpl) return askImpl(cmd, args);
   if (!isWin) return Promise.reject(new Error('waking desktop apps works on Windows only'));
   const run = () => new Promise((resolve, reject) => {
     if (!scriptPath) setDir(os.tmpdir());
@@ -153,7 +155,7 @@ function soft(code, msg) { return Object.assign(new Error(msg), { code, soft: SO
 const where = h => `${LABEL[h.app]} conversation "${h.title || h.id}"`;
 const idKey = h => '/' + h.id;   // the conversation's own id in the app's address: /chat/<id>, /code/<id>, /epitaxy/<id>…
 // marker = text that is only in this wake-up, so a wake-up is never sent twice
-async function wake(home, text, marker) {
+async function wake(home, text, marker, depth = 0) {
   const app = home.app;
   let st = await look(app).catch(e => { throw soft('timeout', e.message); });
   const showing = s => s && s.window && (app === 'claude' ? String(s.url || '').includes(idKey(home)) : true);
@@ -165,13 +167,14 @@ async function wake(home, text, marker) {
       await sleep(i < 3 ? 1500 : 2000);
       st = await look(app).catch(() => null);
       if (showing(st) && st.composer && titled(st) && (app === 'claude' || i >= 1)) break;
+      if (app === 'claude' && showing(st) && st.belongsToChat) break;   // a session view of a chat: the send step goes to the chat
       if (app === 'codex' && showing(st) && st.composer && i >= 6) break;   // a renamed thread: its content is checked below instead
     }
   }
   if (!st || !st.running) throw soft('not_open', `${LABEL[app]} did not start`);
   if (!showing(st)) throw soft('wrong_conversation', `${LABEL[app]} did not open ${where(home)} (it shows ${st.url || st.title || 'nothing'}) — nothing was sent`);
   const expect = { mustNotContain: alnum(marker) };
-  if (app === 'claude') expect.url = idKey(home);
+  if (app === 'claude') { expect.url = idKey(home); expect.followChat = true; }
   else {
     const file = home.file && fs.existsSync(home.file) ? home.file : fileOfThread(home.id);
     if (!file) throw soft('wrong_conversation', `the Codex thread ${home.id} no longer exists — nothing was sent`);
@@ -184,6 +187,12 @@ async function wake(home, text, marker) {
   }
   const r = await ask('send', { app, text, ...expect }, 60000).catch(e => { throw soft('timeout', e.message); });
   if (r.already) return { already: true, file: home.file, from: expect.from, at: Date.now() };
+  if (!r.ok && r.code === 'moved_to_chat' && depth < 1) {
+    // Claude Desktop: the conversation MiniNet had was the session behind a chat — the app opened that chat: from now
+    // on the chat is this AI's home (the caller keeps this same object), and the wake-up is written there
+    const chat = claudeHome(r.url, r.title);
+    if (chat && chat.id !== home.id) { home.fromSession = home.fromSession || home.id; Object.assign(home, { id: chat.id, path: chat.path, link: chat.link, title: chat.title || home.title }); return wake(home, text, marker, depth + 1); }
+  }
   if (!r.ok) throw soft(r.code || 'error', `${where(home)}: ${r.error}`);
   return { sent: true, title: String(r.title || '').replace(/\s+-\s+Claude$/, ''), url: r.url, file: home.file, from: expect.from, at: Date.now() };
 }
@@ -227,4 +236,4 @@ async function answer(home, marker, sent, { maxMs = 40 * 60e3, onStart } = {}) {
   return { ok: false, reply: 'no answer yet after ' + Math.round(maxMs / 60e3) + ' minutes' };
 }
 
-module.exports = { setDir, appFor, find, wake, answer, look, claudeHome, codexHome, LABEL, _test: { alnum, rollouts, threadIdOf, lastAgentMessage, CLAUDE_PATH, CODEX_LINK } };
+module.exports = { setDir, appFor, find, wake, answer, look, claudeHome, codexHome, LABEL, _test: { setAsk: f => { askImpl = f; }, alnum, rollouts, threadIdOf, lastAgentMessage, CLAUDE_PATH, CODEX_LINK } };

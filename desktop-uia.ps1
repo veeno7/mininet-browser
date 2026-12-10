@@ -33,13 +33,18 @@ function Doc($root) {
   # Chromium builds its accessibility tree the first time someone asks, so look a few times
   for ($i = 0; $i -lt 10; $i++) {
     $docs = All $root $CT::Document
-    $d = $docs | Sort-Object { $_.Current.BoundingRectangle.Width * $_.Current.BoundingRectangle.Height } -Descending | Select-Object -First 1
-    if ($d -and (All $d $CT::Button).Count -gt 3) { return $d }
+    # the app can hold more than one page layer (one may be empty): the page that has a web address is the conversation
+    $withUrl = @($docs | Where-Object { ([string](Val $_)) -match '^https?://' })
+    $pool = if ($withUrl.Count) { $withUrl } else { $docs }
+    $d = $pool | Sort-Object { $_.Current.BoundingRectangle.Width * $_.Current.BoundingRectangle.Height } -Descending | Select-Object -First 1
+    if ($d -and ((All $d $CT::Button).Count -gt 3 -or ($withUrl.Count -and $i -ge 2))) { return $d }
     Start-Sleep -Milliseconds 500
   }
   return $d
 }
 $SIGNIN = '(?i)needs a recent sign-in|sign in again|signed out|session (has )?expired|log in to continue|sign in to continue|please (sign|log) in'
+# Claude Desktop: a Code session that belongs to a chat shows "This session belongs to a chat" + an "Open the chat" button
+function OpenChatBtn($root) { All $root $CT::Button | Where-Object { $_.Current.Name -match '^\s*Open the chat\s*$' } | Select-Object -First 1 }
 function Composer($doc, $a) {
   $eds = All $doc $CT::Edit | Where-Object { $_.Current.Name -match $a.composer }
   return ($eds | Select-Object -Last 1)
@@ -64,6 +69,7 @@ function Look($app, $withText) {
   $ed = Composer $doc $a
   $r.composer = [bool]$ed
   if ($ed) { $r.composerEmpty = (IsEmpty $ed); $r.composerEnabled = $ed.Current.IsEnabled; if (-not $r.composerEmpty) { $v = Val $ed; $r.draft = $v.Substring(0, [Math]::Min(300, $v.Length)) } }
+  $r.belongsToChat = [bool](OpenChatBtn $root)
   $stop = Btn $doc $a.stop; $r.busy = [bool]$stop
   $s = Btn $doc $a.send; $r.sendEnabled = [bool]($s -and $s.Current.IsEnabled)
   $r.minimized = ($root.Current.BoundingRectangle.Width -le 0)
@@ -89,6 +95,19 @@ function Send($q) {
   }
   if (Btn $doc $a.stop) { return @{ ok = $false; code = 'busy'; error = 'the AI in this conversation is still working' } }
   $ed = Composer $doc $a
+  if (-not $ed -and $q.followChat) {
+    # the session view of a chat has no message box: go to the chat it belongs to (the app's own button) and say where
+    $oc = OpenChatBtn $root
+    if ($oc) {
+      try { $oc.GetCurrentPattern($IP).Invoke() } catch { return @{ ok = $false; code = 'no_box'; error = 'this session belongs to a chat, and its "Open the chat" button did not respond' } }
+      for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 500
+        $d2 = Doc (Root (Proc $app).win); $u2 = if ($d2) { Val $d2 } else { $null }
+        if ($u2 -and $u2 -ne $url -and $u2 -match '/chat/') { return @{ ok = $false; code = 'moved_to_chat'; url = $u2; title = [string]$d2.Current.Name; error = 'this session belongs to a chat - MiniNet opened that chat' } }
+      }
+      return @{ ok = $false; code = 'no_box'; error = 'this session belongs to a chat, but the chat did not open' }
+    }
+  }
   if (-not $ed) {
     # the app may be asking the owner to sign in again (e.g. "Claude Code needs a recent sign-in"): no box until they do
     $note = All $root $CT::Text | ForEach-Object { [string]$_.Current.Name } | Where-Object { $_ -match $SIGNIN } | Select-Object -First 1

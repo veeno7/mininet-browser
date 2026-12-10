@@ -48,5 +48,27 @@ fs.writeFileSync(path.join(HOME, 'session_index.jsonl'), line({ id: A, thread_na
   const hc = desk.claudeHome('claude://claude.ai/code/session_01D35sUF4rXj4LGQKdxZvvie'), he = desk.claudeHome('https://claude.ai/epitaxy/session_01D35sUF4rXj4LGQKdxZvvie');
   ok('Claude Code session: the /epitaxy/ address the app shows is the same conversation (opened by its /code/ link)', hc && he && hc.id === he.id && he.link === hc.link && 'https://claude.ai/epitaxy/session_01D35sUF4rXj4LGQKdxZvvie'.includes('/' + hc.id), JSON.stringify({ hc, he }));
   ok('…and a different conversation never matches', !'https://claude.ai/epitaxy/session_OTHER000000000000'.includes('/' + hc.id));
+  // live, 10 Dec: Claude Desktop opened the session but showed "This session belongs to a chat … [Open the chat]" and no box
+  {
+    const S = 'session_01D35sUF4rXj4LGQKdxZvvie', C = 'cccccccc-1111-4222-8333-444444444444';
+    let at = 'https://claude.ai/epitaxy/' + S; const calls = [];
+    desk._test.setAsk(async (cmd, a) => {
+      calls.push({ cmd, a });
+      if (cmd === 'look') return { ok: true, state: at.includes('/chat/') ? { running: true, window: true, url: at, title: 'Our chat', composer: true } : { running: true, window: true, url: at, composer: false, belongsToChat: true } };
+      if (cmd === 'open') { at = String(a.link).replace('claude://claude.ai', 'https://claude.ai').replace('/code/', '/epitaxy/'); return { ok: true }; }
+      if (cmd === 'send') {
+        if (!at.includes(a.url)) return { ok: false, code: 'wrong_conversation', error: 'the app shows ' + at };
+        if (!at.includes('/chat/')) { if (!a.followChat) return { ok: false, code: 'no_box', error: 'could not find the message box' }; at = 'https://claude.ai/chat/' + C; return { ok: false, code: 'moved_to_chat', url: at, title: 'Our chat' }; }
+        return { ok: true, url: at, title: 'Our chat' };
+      }
+      return {};
+    });
+    const home = desk.claudeHome('claude://claude.ai/code/' + S);
+    const t0 = Date.now(); const res = await desk.wake(home, 'hello from MiniNet', '(MiniNet wake-up #1, ref abc123)').catch(e => ({ err: e.message }));
+    ok('session page of a chat: MiniNet follows "Open the chat" and writes the wake-up in the chat', res && res.sent && calls.filter(c => c.cmd === 'send').pop().a.url === '/' + C, JSON.stringify(res));
+    ok('…and that chat is now the conversation it remembers (the session id kept as where it came from)', home.id === C && home.link === 'claude://claude.ai/chat/' + C && home.fromSession === S, JSON.stringify(home));
+    ok('…without waiting for a message box that never comes', Date.now() - t0 < 15000, (Date.now() - t0) + ' ms');
+    desk._test.setAsk(null);
+  }
   console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
 })();
