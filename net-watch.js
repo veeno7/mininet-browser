@@ -19,9 +19,11 @@ function busy(wcId, since = 0) {
 // wait until the requests started since `since` have their answers (at most maxMs), then a short calm moment
 async function waitQuiet(wcId, since, maxMs = 6000) {
   const end = Date.now() + maxMs; const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // a page's request can start a moment after the click (a busy computer, a script that waits a tick): give it 400 ms
+  const earliest = (since || Date.now()) + 400;
   await sleep(150);
   while (Date.now() < end) {
-    if (!busy(wcId, since) && Date.now() - (lastStart.get(wcId) || 0) > 250) { await sleep(120); if (!busy(wcId, since)) return true; }
+    if (Date.now() >= earliest && !busy(wcId, since) && Date.now() - (lastStart.get(wcId) || 0) > 250) { await sleep(120); if (!busy(wcId, since)) return true; }
     await sleep(100);
   }
   return false;
