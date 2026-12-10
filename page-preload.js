@@ -42,14 +42,19 @@ if (untouched && window === window.top) try {
 // Identity vault: when the owner signs in or signs up by typing a password themselves, offer to save it (the owner
 // decides in MiniNet's own window). Runs here, isolated from the page; passwords MiniNet typed itself are skipped.
 if (!untouched) try {
-  let lastSent = '';
+  let lastSent = '', lastUser = '';
   const capture = (scope) => {
     try {
       const root = scope && scope.querySelectorAll ? scope : document;
       const pw = [...root.querySelectorAll('input[type=password]')].filter(e => e.value);
-      if (!pw.length || pw.some(e => e.hasAttribute('data-mn-vault'))) return;
+      if (pw.some(e => e.hasAttribute('data-mn-vault'))) return;
       const user = [...root.querySelectorAll('input')].find(e => /^(email|text|tel)$/i.test(e.type || 'text') && e.value &&
         /user|email|login|phone|account|identifier|handle/i.test((e.name || '') + ' ' + (e.id || '') + ' ' + (e.autocomplete || '') + ' ' + (e.getAttribute('aria-label') || '') + ' ' + (e.placeholder || '')));
+      if (!pw.length) {
+        // a username-first sign-in (Google, Microsoft…): remember the username for the password step that follows
+        if (user && !user.hasAttribute('data-mn-vault')) { const u = user.value; if (u && u !== lastUser) { lastUser = u; ipcRenderer.send('mn-capture', { username: u, userOnly: true }); } }
+        return;
+      }
       const password = pw[pw.length - 1].value, username = user ? user.value : '';
       const key = username + '\u0000' + password; if (key === lastSent) return; lastSent = key;
       ipcRenderer.send('mn-capture', { username, password, isNew: pw.length > 1 || /new-password/i.test(pw[0].autocomplete || '') });

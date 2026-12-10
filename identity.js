@@ -605,19 +605,69 @@ async function ownerOp(op, a = {}) {
       o.password = null;
       await broker('audit', { who: 'owner', action: same ? 'password updated' : 'password saved', site: m.site, identity: m.id, label: m.label }); return m;
     }
+    case 'undoAutoSave': {
+      const at = autoSaved.get(a.id); if (!at || Date.now() - at > 30 * 60e3) throw new Error('That sign-in can only be removed in Passwords now');
+      const m = await broker('get', { id: a.id }); await broker('remove', { id: a.id }); autoSaved.delete(a.id);
+      await broker('audit', { who: 'owner', action: 'automatic save undone', site: m.site, identity: m.id, label: m.label }); return { ok: true };
+    }
     case 'trustedExtensions': return { extensions: ext ? ext.list().filter(e => e.hasJs && !(e.author === 'MiniNet' && e.id === 'reading-ruler')).map(e => ({ id: e.id, name: e.name, author: e.author, matches: e.matches })) : [] };
     default: throw new Error('Unknown vault operation ' + op);
   }
 }
+// The owner's sign-ins are saved BY THEMSELVES (policy autoSave, on by default): when the owner signs in or signs up by
+// typing a password, MiniNet waits until the site accepted it (the password box is gone), then saves or updates it —
+// a mistyped password is never saved over a good one. With autoSave off, the owner is asked first (an offer card).
+const lastUser = new Map();   // wcId|site -> { u, t }: the username typed on a username-first page
+const autoSaved = new Map();  // identity id -> time saved by itself (the owner may undo it from the card)
+const pendingCaps = new Map();   // wcId|site|username -> the newest typed sign-in waiting for the site's answer
+const prettySite = s => String(s || '').replace(/\.(com|ng|org|net|io|co|app|dev|ai|tv|me)(\.[a-z]{2})?$/i, '').replace(/^./, c => c.toUpperCase());
+const PW_VISIBLE = `(() => [...document.querySelectorAll('input[type=password]')].some(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; }))()`;
+function saveWhenAccepted(wc, cap) {
+  const key = wc.id + '|' + cap.site + '|' + cap.username;
+  const old = pendingCaps.get(key); if (old) old.password = null;   // a newer attempt replaces the earlier (wrong) one
+  pendingCaps.set(key, cap);
+  const t0 = Date.now(), startUrl = wc.getURL();
+  const done = () => { if (pendingCaps.get(key) === cap) pendingCaps.delete(key); cap.password = null; };
+  const tick = async () => {
+    if (pendingCaps.get(key) !== cap || !cap.password) return;   // replaced by a newer attempt
+    if (wc.isDestroyed()) return done();
+    let pw = true; try { pw = await wc.executeJavaScriptInIsolatedWorld(999, [{ code: PW_VISIBLE }]); } catch {}
+    const here = wc.getURL();
+    // accepted = the site no longer shows a password box (it moved on to the account, a code step or a welcome page)
+    if (!wc.isLoading() && !pw && siteOf((originInfo(here) || {}).host) === cap.site) {
+      try {
+        const same = (await broker('list', { site: cap.site })).find(i => i.username === cap.username);
+        if (same && same.hasPassword && await broker('same', { id: same.id, password: cap.password }).catch(() => false)) return done();
+        const m = same ? await broker('update', { id: same.id, password: cap.password })
+          : await broker('add', { origins: [cap.origin], site: cap.site, username: cap.username, password: cap.password, label: prettySite(cap.site) + (cap.username ? ' · ' + cap.username : ''), createdBy: cap.isNew ? 'owner (saved by itself when signing up)' : 'owner (saved by itself when signing in)', aiUse: 'auto' });
+        if (!same) autoSaved.set(m.id, Date.now());
+        await broker('audit', { who: 'owner', action: same ? 'password updated by itself' : 'password saved by itself', site: m.site, identity: m.id, label: m.label });
+        log('vault: ' + (same ? 'updated' : 'saved') + ' the sign-in for ' + m.site + ' by itself');
+        notifyShell('vault-saved', { id: m.id, site: m.site, username: m.username, label: m.label, update: !!same });
+      } catch (e) { log('ERROR vault auto-save ' + e.message); }
+      return done();
+    }
+    // the site loaded a page that again asks for the password (e.g. "Wrong password"): this attempt was refused
+    if (!wc.isLoading() && pw && here !== startUrl) return done();
+    if (Date.now() - t0 > 60e3) return done();   // never accepted: nothing is saved
+    setTimeout(tick, 1200);
+  };
+  setTimeout(tick, 1500);
+}
 function onCapture(e, d) {
-  if (!state.open || !d || !d.password) return;
+  if (!state.open || !d) return;
   let url = ''; try { url = e.senderFrame.url; } catch {}
   const o = originInfo(url); if (!o || !(o.protocol === 'https:' || (o.protocol === 'http:' && isLoopback(o.host)))) return;
   let top = ''; try { top = e.sender.getURL(); } catch {}
   if (!top || siteOf((originInfo(top) || {}).host) !== o.site) return;   // only first-party sign-in forms
+  if (d.userOnly) { if (d.username) lastUser.set(e.sender.id + '|' + o.site, { u: String(d.username).slice(0, 200), t: Date.now() }); return; }
+  if (!d.password) return;
+  if (!d.username) { const lu = lastUser.get(e.sender.id + '|' + o.site); if (lu && Date.now() - lu.t < 15 * 60e3) d.username = lu.u; }
   for (const x of offers.values()) if (x.site === o.site && x.username === d.username && x.password === d.password) return;   // same submit seen twice
-  broker('neverList').then(async never => {
+  const wc = e.sender;
+  Promise.all([broker('neverList'), policy().catch(() => ({}))]).then(async ([never, pol]) => {
     if (never.includes(o.site)) return;
+    if (pol.autoSave !== false) return saveWhenAccepted(wc, { origin: o.origin, site: o.site, username: String(d.username || '').slice(0, 200), password: String(d.password).slice(0, 500), isNew: !!d.isNew });
     const list = await broker('list', { site: o.site });
     const same = list.find(i => i.username === String(d.username || ''));
     if (same && same.hasPassword && await broker('same', { id: same.id, password: String(d.password) }).catch(() => false)) return;
@@ -633,9 +683,17 @@ function init(opts) {
   shellWc = opts.shellWc || shellWc; log = opts.log || log; ext = opts.ext || null; notifyShell = opts.notifyShell || notifyShell;
   ipcMain.handle('vault', async (e, op, a) => { if (!fromShell(e)) throw new Error('Not allowed'); return ownerOp(op, a || {}); });
   ipcMain.on('mn-capture', onCapture);
-  ready = openVault().then(s => { if (s.open) log('identity vault open'); return s; });
+  ready = openVault().then(async s => {
+    // always on: the first time, the vault turns itself on (key protected by this Windows user's DPAPI)
+    if (!s.setUp && !s.error && process.env.MININET_VAULT_NO_AUTO !== '1' && protectionInfo().usable) {
+      try { s = await setupVault(); await broker('audit', { who: 'MiniNet', action: 'vault turned on by itself', result: protectionInfo().backend }); log('identity vault turned on by itself'); }
+      catch (e) { log('ERROR vault auto-on ' + e.message); }
+    }
+    if (s.open) { log('identity vault open'); refreshSites(); }
+    return s;
+  });
   app.on('will-quit', () => { try { if (child) child.kill(); } catch {} });
   return ready;
 }
 async function emailCodesPrivate() { if (!state.open) return false; try { return (await policy()).emailCodes === 'fill'; } catch { return false; } }
-module.exports = { init, emailCodesPrivate, protectsUrl, extTrusted, watching: () => locks.size > 0 || tainted.size > 0, installTools, guard, scrub, scrubText, siteOf, allowedFor, ownerOp, broker, whenReady: () => ready, state: () => state, isLocked: () => locks.size > 0, fillCode, _test: { locks, tainted, prints, offers, remember, restart: async () => { await broker('close'); state = { setUp: true, open: false }; return openVault(); }, keyFileJson: () => readKeyFile() } };
+module.exports = { _autoSaved: autoSaved, init, emailCodesPrivate, protectsUrl, extTrusted, watching: () => locks.size > 0 || tainted.size > 0, installTools, guard, scrub, scrubText, siteOf, allowedFor, ownerOp, broker, whenReady: () => ready, state: () => state, isLocked: () => locks.size > 0, fillCode, _test: { locks, tainted, prints, offers, remember, restart: async () => { await broker('close'); state = { setUp: true, open: false }; return openVault(); }, keyFileJson: () => readKeyFile() } };

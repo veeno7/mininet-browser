@@ -140,6 +140,14 @@ window.app.on('vault-offer', o => card('vault-offer-' + o.id, `
   (el, done) => { for (const a of ['save', 'later', 'never']) el.querySelector(`[data-a=${a}]`).onclick = () => done(a); })
   .then(answer => V('offer', { id: o.id, answer })).then(r => { if (r && r.id) toast('Saved in your vault'); }).catch(vaultErr));
 
+/* "Saved" — MiniNet saved a sign-in by itself after the owner signed in or signed up (the site accepted it) */
+window.app.on('vault-saved', o => card('vault-saved-' + o.id, `
+  <div class="hd"><img src="icon.png"><b>${o.update ? 'Updated' : 'Saved'} your sign-in for ${esc(o.site)}</b></div>
+  <small>${esc(o.username || 'no username')} · kept encrypted in your vault. Next time MiniNet (and your AIs) can sign you in here without anyone seeing the password.</small>
+  <div class="acts"><button class="btn sun" data-a="ok">OK</button>${o.update ? '' : '<button class="btn" data-a="undo">Don\'t keep it</button>'}</div>`,
+  (el, done) => { for (const a of ['ok', 'undo']) { const b = el.querySelector(`[data-a=${a}]`); if (b) b.onclick = () => done(a); } })
+  .then(a => a === 'undo' ? V('undoAutoSave', { id: o.id }).then(() => toast('Removed from your vault')) : null).catch(vaultErr));
+
 /* key button in the address bar: fill a saved sign-in into this page */
 (function keyButton() {
   const star = $('#bStar'); if (!star) return;

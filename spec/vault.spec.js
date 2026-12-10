@@ -3,6 +3,7 @@
 // MCP tool endpoint. A recorder sees EVERY tool answer, and no answer may contain a saved password.
 // Run: MININET_VAULT_TEST=1 xvfb-run -a node_modules/.bin/electron --no-sandbox --disable-gpu spec/vault.spec.js
 process.env.MININET_VAULT_TEST = '1';
+process.env.MININET_VAULT_NO_AUTO = '1';   // this suite tests turning the vault on by hand (spec/vault-auto.spec.js: by itself)
 const path = require('path'); process.chdir(path.join(__dirname, '..'));
 const fs = require('fs'); const http = require('http'); const crypto = require('crypto');
 const electron = require('electron'); const { app } = electron; app.disableHardwareAcceleration();
@@ -115,7 +116,7 @@ app.whenReady().then(async () => {
     const st0 = await identity.ownerOp('status');
     ok('the key protection is reported (' + st0.protection + ')', !!st0.protection);
     console.log('  running on ' + process.platform + ' as Windows/OS user ' + require('os').userInfo().username + ', data ' + DATAD);
-    await identity.ownerOp('setup', { policy: { aiSignIn: 'auto', aiCreateAccounts: 'auto', emailCodes: 'fill' }, pin: '2468' });
+    await identity.ownerOp('setup', { policy: { aiSignIn: 'auto', aiCreateAccounts: 'auto', emailCodes: 'fill', autoSave: false }, pin: '2468' });
     const st1 = await identity.ownerOp('status');
     ok('vault is set up and open, with a PIN', st1.open && st1.hasPin, JSON.stringify(st1));
     const seyi = await identity.ownerOp('add', { url: GOOD + '/login', username: 'seyi', password: users.seyi, label: 'Seyi @ Good' });
