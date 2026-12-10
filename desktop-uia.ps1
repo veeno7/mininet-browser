@@ -39,6 +39,7 @@ function Doc($root) {
   }
   return $d
 }
+$SIGNIN = '(?i)needs a recent sign-in|sign in again|signed out|session (has )?expired|log in to continue|sign in to continue|please (sign|log) in'
 function Composer($doc, $a) {
   $eds = All $doc $CT::Edit | Where-Object { $_.Current.Name -match $a.composer }
   return ($eds | Select-Object -Last 1)
@@ -88,7 +89,12 @@ function Send($q) {
   }
   if (Btn $doc $a.stop) { return @{ ok = $false; code = 'busy'; error = 'the AI in this conversation is still working' } }
   $ed = Composer $doc $a
-  if (-not $ed) { return @{ ok = $false; code = 'no_box'; error = 'could not find the message box' } }
+  if (-not $ed) {
+    # the app may be asking the owner to sign in again (e.g. "Claude Code needs a recent sign-in"): no box until they do
+    $note = All $root $CT::Text | ForEach-Object { [string]$_.Current.Name } | Where-Object { $_ -match $SIGNIN } | Select-Object -First 1
+    if ($note) { return @{ ok = $false; code = 'needs_signin'; error = "the app is asking you to sign in again (`"$($note.Substring(0, [Math]::Min(120, $note.Length)))`") - its message box comes back only after that"; url = $url; title = $title } }
+    return @{ ok = $false; code = 'no_box'; error = 'could not find the message box' }
+  }
   if (-not $ed.Current.IsEnabled) { return @{ ok = $false; code = 'no_box'; error = 'the message box is switched off' } }
   if (-not (IsEmpty $ed)) { $v = Val $ed; if ($v.Trim() -ne $text.Trim()) { return @{ ok = $false; code = 'owner_draft'; error = 'there is an unsent draft in the message box'; draft = $v.Substring(0, [Math]::Min(200, $v.Length)) } } }
   $want = ($text -replace '\s+', ' ').Trim(); $head = $want.Substring(0, [Math]::Min(40, $want.Length)); $got = ''

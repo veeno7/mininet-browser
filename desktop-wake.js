@@ -19,7 +19,7 @@ const { spawn } = require('child_process');
 
 const isWin = process.platform === 'win32';
 const LABEL = { claude: 'Claude Desktop', codex: 'Codex Desktop', 'claude-code': 'Claude Code' };
-const SOFT = new Set(['busy', 'owner_draft', 'not_open', 'timeout']);   // try again later without counting a failed try
+const SOFT = new Set(['busy', 'owner_draft', 'not_open', 'timeout', 'needs_signin']);   // try again later without counting a failed try
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const alnum = s => String(s || '').replace(/[^A-Za-z0-9]/g, '');
 const clip = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };

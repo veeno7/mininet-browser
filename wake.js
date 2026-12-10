@@ -252,8 +252,9 @@ function install(TOOLS, x) {
       w.lastError = e.message;
       if (e.soft && Date.now() < w.t + (w.maxHours + 2) * 3600e3) {
         // not a failure: the app is busy, the owner is writing in its message box, or it is still starting — try again soon
+        if (e.code === 'needs_signin' && !e.retryMs) e.retryMs = 5 * 60e3;   // the owner has to sign in first: look again every 5 minutes
         w.status = 'retry'; w.retryAt = Date.now() + (e.retryMs || SOFT_RETRY_MS);
-        if (w.waitingOn !== e.code) { w.waitingOn = e.code; if (e.code === 'owner_draft') notify({ type: 'wake', text: `Waiting to wake ${w.by}: you have an unsent draft in its message box` }); if (e.code === 'locked') notify({ type: 'wake', text: `Waiting to wake ${w.by}: the screen is locked and ${w.by} can only be woken through its window` }); if (e.code === 'network') notify({ type: 'wake', text: `Waiting to wake ${w.by}: its service cannot be reached (no internet?) — trying again every 2 minutes` }); }
+        if (w.waitingOn !== e.code) { w.waitingOn = e.code; if (e.code === 'owner_draft') notify({ type: 'wake', text: `Waiting to wake ${w.by}: you have an unsent draft in its message box` }); if (e.code === 'needs_signin') notify({ type: 'wake', text: `Waiting to wake ${w.by}: ${desk.LABEL[w.channel.home && w.channel.home.app] || 'the app'} is asking you to sign in again — the wake-up is kept and sent once you have` }); if (e.code === 'locked') notify({ type: 'wake', text: `Waiting to wake ${w.by}: the screen is locked and ${w.by} can only be woken through its window` }); if (e.code === 'network') notify({ type: 'wake', text: `Waiting to wake ${w.by}: its service cannot be reached (no internet?) — trying again every 2 minutes` }); }
         save(); return;
       }
       w.tries = (w.tries || 0) + 1;

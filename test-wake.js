@@ -31,7 +31,7 @@ desk.find = async (appName, link, key) => {
 desk.wake = async (home, text, marker) => {
   if (home.id === 'restart-test') { sent.push({ home, text, marker }); return { sent: true, title: home.title }; }
   const next = wakeScript.shift() || 'ok';
-  if (next !== 'ok') { const soft = ['busy', 'owner_draft', 'not_open'].includes(next); throw Object.assign(new Error('stand-in: ' + next), { code: next, soft }); }
+  if (next !== 'ok') { const soft = ['busy', 'owner_draft', 'not_open', 'needs_signin'].includes(next); throw Object.assign(new Error('stand-in: ' + next), { code: next, soft }); }
   sent.push({ home, text, marker }); return { sent: true, title: home.title };
 };
 desk.answer = async (home, marker) => { await new Promise(r => setTimeout(r, 1500)); return { ok: true, reply: 'Carrying on: ' + marker }; };
@@ -189,6 +189,13 @@ app.whenReady().then(async () => {
     const rs = sent.find(x => x.home.id === 'restart-test');
     ok('restart: a mission running when MiniNet closed carries on, and its AI is woken in its own conversation', rs && rs.text.includes('your mission #20261202-aaaaaa'), JSON.stringify(sent.map(x => x.home.id)));
 
+    // the app asks the owner to sign in again (live, 9 Dec: "Claude Code needs a recent sign-in"): the wake-up is kept, not failed
+    wakeScript = ['needs_signin', 'needs_signin', 'needs_signin', 'needs_signin'];
+    r1 = await call('wake_me', { seconds: 1, then: 'sign-in test' }, 'Claude');
+    const a7 = byId(r1.data && r1.data.watching);
+    ok('app asks for a sign-in: the wake-up waits (kept, tries not used up), checked again every 5 minutes', !!(await until(async () => a7 && a7.status === 'retry' && a7.waitingOn === 'needs_signin' && !(a7.tries > 0) && a7.retryAt - Date.now() > 4 * 60e3 && a7, 20000)), a7 && JSON.stringify({ st: a7.status, w: a7.waitingOn, tries: a7.tries, in: a7.retryAt - Date.now() }));
+    wakeScript = []; if (a7) a7.retryAt = Date.now();
+    ok('…and is written into the chat once the owner has signed in', !!(await until(async () => a7 && a7.status === 'woke' && a7, 20000)));
     // ---- away mode: waking without the app window (Codex's own command line resumes the same thread) ----
     if (process.platform !== 'win32') {   // the stand-in Codex is a script; on Windows the real Codex is tested live
     console.log('— away mode / background wake');
