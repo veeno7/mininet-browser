@@ -18,6 +18,7 @@ $TP = [System.Windows.Automation.TextPattern]::Pattern
 $APPS = @{
   claude = @{ proc = @('claude'); path = '\Claude_'; composer = '^(Write your prompt to Claude|Reply to Claude|Message Claude|Write a message)'; send = '^(Send message|Send)$'; stop = '^(Stop response|Stop generating|Stop)$' }
   codex  = @{ proc = @('ChatGPT', 'Codex'); path = 'OpenAI.Codex'; composer = '^(Work with Codex|Ask Codex|Ask for follow-up|Message Codex)'; send = '^(Send|Send message|Submit)$'; stop = '^(Stop|Stop response|Interrupt|Cancel)$' }
+  gemini = @{ proc = @('gemini'); path = '\Google\Gemini\'; composer = '^(Ask Gemini|Type @|Enter a prompt|Message Gemini)'; send = '^(Send message|Send|Submit)$'; stop = '^(Stop response|Stop generating|Stop)$' }
 }
 
 function Proc($app) {
@@ -51,7 +52,9 @@ function Composer($doc, $a) {
 }
 function IsEmpty($ed) {
   $v = (Val $ed); if ($null -eq $v) { return $true }
-  $v = $v.Trim(); return ($v -eq '' -or $v -eq $ed.Current.Name.Trim())   # Codex shows its placeholder as the value
+  $v = $v.Trim()
+  # Codex shows its placeholder as the value; Gemini shows "Ask Gemini" (or its connector hint) in an empty box
+  return ($v -eq '' -or $v -eq $ed.Current.Name.Trim() -or $v -match '^(Ask Gemini|Type @ for connectors, skills and more|Enter a prompt for Gemini)$')
 }
 function Btn($doc, $re) { All $doc $CT::Button | Where-Object { $_.Current.Name -match $re } | Select-Object -Last 1 }
 function DocText($doc) {

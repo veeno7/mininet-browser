@@ -18,7 +18,7 @@ const os = require('os');
 const { spawn } = require('child_process');
 
 const isWin = process.platform === 'win32';
-const LABEL = { claude: 'Claude Desktop', codex: 'Codex Desktop', 'claude-code': 'Claude Code' };
+const LABEL = { claude: 'Claude Desktop', codex: 'Codex Desktop', 'claude-code': 'Claude Code', gemini: 'Gemini' };
 const SOFT = new Set(['busy', 'owner_draft', 'not_open', 'timeout', 'needs_signin']);   // try again later without counting a failed try
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const alnum = s => String(s || '').replace(/[^A-Za-z0-9]/g, '');
@@ -75,6 +75,16 @@ function claudeHome(link, title) {
   return { app: 'claude', id: m[1].split('/').pop(), path: p, link: 'claude://claude.ai' + p, title: title ? String(title).replace(/\s+-\s+Claude$/, '') : null };
 }
 
+/* ---------- Gemini desktop app chats ---------- */
+// The Gemini app shows its chat at gemini.google.com/app/<id> (or /devmode/<id> while Developer Mode — the MCP
+// connectors — is on). It has no link that opens a chat from outside, so MiniNet writes into the chat only while
+// the app is showing it, and otherwise tries again later.
+const GEMINI_PATH = /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?((?:app|devmode|gem\/[^/]+)\/([A-Za-z0-9_-]{6,}))\/?(?:[?#].*)?$/i;
+function geminiHome(url, title) {
+  const m = String(url || '').trim().match(GEMINI_PATH); if (!m) return null;
+  return { app: 'gemini', id: m[2], path: '/' + m[1], link: null, title: title && !/^google gemini$/i.test(String(title).trim()) ? String(title).replace(/\s+-\s+Gemini$/, '') : null };
+}
+
 /* ---------- Codex Desktop threads ---------- */
 const codexHomeDir = () => process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const CODEX_LINK = /^codex:\/\/threads\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i;
@@ -110,10 +120,24 @@ function lastAgentMessage(file) {
 function codexHome(id) { id = String(id).toLowerCase(); return { app: 'codex', id, link: 'codex://threads/' + id, title: threadTitle(id) }; }
 
 /* ---------- which conversation is this AI in? ---------- */
-function appFor(who) { return /codex/i.test(who) ? 'codex' : /claude[ _-]?code/i.test(who) ? 'claude-code' : /claude/i.test(who) ? 'claude' : null; }
+function appFor(who) { return /codex/i.test(who) ? 'codex' : /claude[ _-]?code/i.test(who) ? 'claude-code' : /claude/i.test(who) ? 'claude' : /gemini/i.test(who) ? 'gemini' : null; }
 // key = text of the call being made right now (the wake_me "then", or the mission goal); tool = how the app shows that call
 async function find(app, link, key, tool = /wake[ _]?me/i) {
   if (app === 'claude-code') return require('./headless-wake').findClaudeCode(key, String(tool.source).includes('mission') ? 'mission_start' : 'wake_me');
+  if (app === 'gemini') {
+    if (link) { const h = geminiHome(link); if (!h) throw new Error('chat_url must be your Gemini chat address: https://gemini.google.com/app/<id>'); return { home: h, how: 'the link you gave' }; }
+    if (!isWin) throw new Error('MiniNet can only see the Gemini app on Windows.');
+    let st = null;
+    for (let i = 0; i < 4; i++) {   // the app needs a moment to show the call that is running right now
+      st = await look('gemini', 6000);
+      if (!st.running || !st.window) throw new Error('The Gemini app is not open on this computer, so MiniNet cannot tell which chat you are in. Pass chat_url = your chat address (https://gemini.google.com/app/<id>).');
+      if (geminiHome(st.url) && (tool.test(st.text || '') || st.busy)) break;
+      await sleep(900);
+    }
+    const h = geminiHome(st.url, st.title);
+    if (!h) throw new Error(`The Gemini app is showing ${st.url || 'no chat'}, so MiniNet cannot tell which chat you are in. Pass chat_url = https://gemini.google.com/app/<id>.`);
+    return { home: h, how: 'the chat the Gemini app is showing, where this call is running' };
+  }
   if (link) {
     const h = app === 'codex' ? (String(link).match(CODEX_LINK) && codexHome(String(link).match(CODEX_LINK)[1])) : claudeHome(link);
     if (!h) throw new Error(app === 'codex' ? 'chat_url must be your Codex Desktop thread link: codex://threads/<thread id>' : 'chat_url must be your Claude Desktop conversation link: claude://claude.ai/chat/<id> (or https://claude.ai/chat/<id>)');
@@ -158,8 +182,17 @@ const idKey = h => '/' + h.id;   // the conversation's own id in the app's addre
 async function wake(home, text, marker, depth = 0) {
   const app = home.app;
   let st = await look(app).catch(e => { throw soft('timeout', e.message); });
-  const showing = s => s && s.window && (app === 'claude' ? String(s.url || '').includes(idKey(home)) : true);
+  const showing = s => s && s.window && (app === 'claude' || app === 'gemini' ? String(s.url || '').includes(idKey(home)) : true);
   const titled = s => app !== 'codex' || !home.title || (s && s.title === home.title);
+  if (app === 'gemini') {
+    // no link can open a Gemini chat from outside: write only while the app shows this very chat, else try again later
+    if (!st || !st.running || !st.window) throw soft('not_open', 'the Gemini app is not open — MiniNet sends the wake-up once it is');
+    if (!showing(st)) throw soft('not_open', `the Gemini app is showing another chat, not ${where(home)} — MiniNet sends the wake-up when that chat is open again`);
+    const r = await ask('send', { app, text, url: idKey(home), mustNotContain: alnum(marker) }, 60000).catch(e => { throw soft('timeout', e.message); });
+    if (r.already) return { already: true, at: Date.now() };
+    if (!r.ok) throw soft(r.code || 'error', `${where(home)}: ${r.error}`);
+    return { sent: true, title: String(r.title || '').replace(/^Google Gemini$/i, '') || home.title, url: r.url, at: Date.now() };
+  }
   if (app === 'codex' || !showing(st) || st.minimized) {
     // the app's own link opens exactly that conversation (and starts the app if it was closed)
     await ask('open', { link: home.link });
@@ -221,15 +254,15 @@ async function answer(home, marker, sent, { maxMs = 40 * 60e3, onStart } = {}) {
   let started = false, idle = 0;
   while (Date.now() < until) {
     await sleep(5000);
-    let st; try { st = await look('claude', 20000); } catch { continue; }
-    if (!String(st.url || '').includes(idKey(home))) { if (started) return { ok: true, reply: '(Claude Desktop moved to another conversation before MiniNet could read the answer)' }; continue; }
+    let st; try { st = await look(home.app === 'gemini' ? 'gemini' : 'claude', 20000); } catch { continue; }
+    if (!String(st.url || '').includes(idKey(home))) { if (started) return { ok: true, reply: `(${LABEL[home.app] || 'The app'} moved to another conversation before MiniNet could read the answer)` }; continue; }
     if (st.busy) { if (!started) { started = true; onStart && onStart(); } idle = 0; continue; }
     if (!started && !alnum(st.text).includes(m)) continue;
     if (++idle < 2) continue;
     const t = String(st.text || ''), at = t.lastIndexOf(marker.slice(-12));
     let reply = at >= 0 ? t.slice(at + 12) : t.slice(-1500);
     // keep the answer itself: drop the app's buttons, timestamps, tool rows and its one-line "Claude responded:" preview
-    const NOISE = /^(Copy|Retry|Edit|Share|Give positive feedback|Give negative feedback|Claude is AI and can make mistakes\.|Add files, connectors, and more|Dictate|Microphone|Stop response|Send message|(Opus|Sonnet|Haiku|Fable|Mythos) [\d.]+|Extra|just now|\d+ (seconds?|minutes?|hours?) ago|Claude responded:.*|Claude is responding|(Used|Using) [^.!?]{0,160}|Thought for .{1,20}|Ran \d+ commands?|Linked to .*|Which computer|running)$/;
+    const NOISE = /^(Copy|Retry|Edit|Share|Give positive feedback|Give negative feedback|Claude is AI and can make mistakes\.|Add files, connectors, and more|Dictate|Microphone|Stop response|Send message|(Opus|Sonnet|Haiku|Fable|Mythos) [\d.]+|Extra|just now|\d+ (seconds?|minutes?|hours?) ago|Claude responded:.*|Claude is responding|(Used|Using) [^.!?]{0,160}|Thought for .{1,20}|Ran \d+ commands?|Linked to .*|Which computer|running|Expand|Copy prompt|Gemini said|Good response|Bad response|Redo|Show more options|Upload & tools|Share screen|Ask Gemini|Open mode picker.*|Dictate.*|Gemini is AI and can make mistakes\.|Open menu for conversation actions\.|Connecting to .*|Let Gemini use .*|Don't allow|Allow once|Always allow|Allow|Review permissions|Choose to let Gemini .*)$/;
     reply = reply.replace(/\uFFFC/g, '').split('\n').map(l => l.trim()).filter(l => l && !NOISE.test(l)).filter((l, i, a) => l !== a[i - 1]).join('\n').trim();
     return { ok: true, reply: reply.slice(0, 3000) };
   }

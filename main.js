@@ -4,6 +4,12 @@ const path = require('path');
 const os = require('os');
 const fs = require('fs');
 
+// Windows stops drawing a window that another window (Gemini, Claude, Codex…) fully covers ("occlusion"). Then
+// screenshot, read_screen and mission pictures time out while the owner chats with an AI on top of MiniNet.
+// MiniNet keeps drawing its tabs even when it is covered, so an AI can always see the page.
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+
 /* ---------------- one data folder, however MiniNet is started ----------------
    Windows gives programs started from inside a Store-packaged app (such as the Claude desktop app) a private copy
    of AppData. So MiniNet started from there and MiniNet started by Windows at sign-in saw two different sets of
@@ -82,7 +88,11 @@ function isAd(url) {
 }
 
 // every start and stop is written to startup.log, so a start that silently fails (e.g. at Windows sign-in) can be traced
-if (!app.requestSingleInstanceLock()) { startLog('MiniNet is already running — this copy closes and shows that one'); app.quit(); }
+// A second copy (a link opened from another app, Windows sign-in, the watchdog) must stop RIGHT HERE: app.quit() is
+// not immediate, so the copy used to carry on starting up - AI control, away mode and its own watchdog - and when it
+// closed, that watchdog thought MiniNet had crashed and started yet another copy, every ~17 s (the window flashed).
+const GOT_LOCK = app.requestSingleInstanceLock();
+if (!GOT_LOCK) { startLog('MiniNet is already running — this copy closes and shows that one'); app.exit(0); }
 app.on('will-quit', () => startLog('quitting'));
 app.on('child-process-gone', (e, d) => { if (d.reason !== 'clean-exit') startLog('helper process stopped: ' + d.type + ' ' + d.reason + (d.exitCode ? ' ' + d.exitCode : '')); });
 app.on('render-process-gone', (e, wc, d) => { let u = ''; try { u = new URL(wc.getURL()).hostname; } catch {} startLog('page stopped: ' + d.reason + ' ' + u);
@@ -95,8 +105,42 @@ app.on('second-instance', (e, argv) => {
   if (win.isMinimized()) win.restore();
   win.focus();
   const url = argv.find(a => /^https?:\/\//.test(a));
+  if (url && handOffAppSignIn(url)) return;
   if (url) win.webContents.send('open-tab', url);
 });
+
+/* ---------------- Google sign-in for desktop apps (Antigravity, Gemini CLI, gcloud, Codex...) ----------------
+   A desktop app that signs in with Google opens its sign-in page in the default browser (MiniNet) and waits for the
+   answer on its own address on this laptop (http://localhost:PORT/...). Google will not finish such a sign-in inside
+   an app built like MiniNet: it asks for the password, which it refuses in a tab, and MiniNet's Google window gets
+   "Your browser is not supported" for app sign-ins (measured 2026-12-13 with Antigravity, every browser identity).
+   So MiniNet hands exactly these sign-ins to the laptop's Chrome (or Edge); the answer goes straight back to the app.
+   Everything else, including websites' "Sign in with Google", stays in MiniNet. */
+function isAppGoogleSignIn(u) {
+  try {
+    const x = new URL(u);
+    if (x.hostname !== 'accounts.google.com' || !/^\/(o\/oauth2\/|signin\/oauth)/i.test(x.pathname)) return false;
+    const r = new URL(x.searchParams.get('redirect_uri') || '');
+    return r.protocol === 'http:' && /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(r.hostname);
+  } catch { return false; }
+}
+function systemBrowserExe() {
+  const pf = process.env.ProgramFiles || 'C:\\Program Files', pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', la = process.env.LOCALAPPDATA || '';
+  const list = [pf + '\\Google\\Chrome\\Application\\chrome.exe', pf86 + '\\Google\\Chrome\\Application\\chrome.exe', la + '\\Google\\Chrome\\Application\\chrome.exe',
+    pf86 + '\\Microsoft\\Edge\\Application\\msedge.exe', pf + '\\Microsoft\\Edge\\Application\\msedge.exe'];
+  return list.find(p => { try { return p && fs.existsSync(p); } catch { return false; } }) || '';
+}
+function handOffAppSignIn(u) {
+  if (!isAppGoogleSignIn(u)) return false;
+  const exe = systemBrowserExe();
+  if (!exe) { startLog('app Google sign-in: no Chrome or Edge found, opening it in MiniNet'); return false; }
+  try {
+    require('child_process').spawn(exe, ['--new-window', u], { detached: true, stdio: 'ignore' }).unref();
+    let app_ = '?'; try { app_ = new URL(new URL(u).searchParams.get('redirect_uri')).host; } catch {}
+    startLog('app Google sign-in for ' + app_ + ' handed to ' + path.basename(exe) + ' (Google does not finish app sign-ins inside MiniNet)');
+    return true;
+  } catch (e) { startLog('ERROR app Google sign-in hand-off ' + e.message); return false; }
+}
 
 /* ---------------- shell request/response (used by the AI engine) ---------------- */
 let reqSeq = 0;
@@ -375,6 +419,11 @@ function guardGoogleSignIn(wc) {
     if (GOOGLE_CHOOSER.test(wc.getURL())) pickedGoogleAccount(wc).then(h => { if (h) googlePicked.set(wc.id, { at: Date.now(), h }); });
     if (GOOGLE_AUTHORIZE.test(url)) { googleAuthStart.set(wc.id, url); return; }
     if (!needsCleanGoogleSignIn(url)) return;
+    toCleanWindow(url);
+  });
+  // the page is on its way to a Google page where an email or password must be typed: show a note in the tab and
+  // open the clean sign-in window instead
+  function toCleanWindow(url) {
     const remembered = googlePicked.get(wc.id);
     const picked = remembered && Date.now() - remembered.at < 180000 ? Promise.resolve(remembered.h) : pickedGoogleAccount(wc);
     // never change the page inside this event (Electron crashes): do it right after
@@ -396,6 +445,22 @@ function guardGoogleSignIn(wc) {
       wc.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent('<title>Google sign-in</title><body style="font:16px system-ui;padding:40px;color:#333">' + note + '</body>')).catch(() => {});
       openGoogleSignIn(url, wc, hint).catch(e => startLog('ERROR Google sign-in window ' + e.message));
     });
+  }
+  // Many websites reach Google's authorize address through their own server redirect (notrack.ai: /api/oauth.php ->
+  // 302 -> accounts.google.com/o/oauth2/v2/auth). A redirect is not a new navigation, so did-start-navigation never
+  // sees it. Without this the sign-in window could not run the website's sign-in: after the password it reloaded the
+  // website, which went back to Google, which asked for the password again — round and round.
+  wc.on('did-redirect-navigation', (ev, posUrl, inPlace, posMain) => {
+    const url = ev.url || posUrl, isMain = ev.isMainFrame != null ? ev.isMainFrame : posMain;
+    if (!isMain) return;
+    if (GOOGLE_AUTHORIZE.test(url)) { googleAuthStart.set(wc.id, url); return; }
+    // Google can also answer its authorize address with a redirect straight to its password page: that page must
+    // open in the clean window too (in a tab Google refuses the password or asks again and again)
+    if (needsCleanGoogleSignIn(url)) toCleanWindow(url);
+  });
+  // once the tab is back on an ordinary website, an old Google sign-in start must not be reused by a later sign-in
+  wc.on('did-navigate', (ev, u) => {
+    try { const x = new URL(u); if (/^https?:$/.test(x.protocol) && !/(^|\.)(google\.com|youtube\.com)$/i.test(x.hostname)) googleAuthStart.delete(wc.id); } catch {}
   });
   wc.once('destroyed', () => { googleAuthStart.delete(wc.id); googlePicked.delete(wc.id); });
 }
@@ -846,7 +911,7 @@ const awayFile = () => path.join(app.getPath('userData'), 'away.json');
 function loadAway() { try { Object.assign(away, JSON.parse(fs.readFileSync(awayFile(), 'utf8'))); } catch {} agent.setAway(away.on); }
 function saveAway(extra = {}) { try { fs.writeFileSync(awayFile(), JSON.stringify({ ...away, ...extra })); } catch {} }
 function startWatchdog() {
-  if (watchdogProc || !away.on || !app.isPackaged) return;
+  if (watchdogProc || !away.on || !app.isPackaged || !GOT_LOCK) return;
   try {
     const src = path.join(__dirname, 'watchdog.js'), out = path.join(app.getPath('userData'), 'watchdog.js');
     fs.writeFileSync(out, fs.readFileSync(src));
@@ -1497,6 +1562,7 @@ setInterval(saveSessionCookies, 5 * 60 * 1000).unref?.();   // also every 5 minu
 function startLog(line) { try { let dir; try { dir = app.getPath('userData'); } catch { dir = path.join(process.env.APPDATA || os.homedir(), 'MiniNet Browser'); } const f = path.join(dir, 'startup.log'); if (fs.existsSync(f) && fs.statSync(f).size > 200000) fs.renameSync(f, f + '.old'); fs.appendFileSync(f, new Date().toISOString() + ' ' + line + '\n'); } catch {} }
 app.whenReady().then(async () => {
   startLog('start v' + app.getVersion() + ' args=' + JSON.stringify(process.argv.slice(1)));
+  { const u0 = process.argv.find(a => /^https?:\/\//.test(a)); if (u0) handOffAppSignIn(u0); }   // an app's Google sign-in that started MiniNet
   setupSession();
   { let t; await Promise.race([restoreSessionCookies().catch(e => startLog('ERROR sign-ins ' + e.message)), new Promise(r => { t = setTimeout(() => { startLog('restoring sign-ins took over 20 s — carrying on'); r(); }, 20000); })]); clearTimeout(t); }
   startLog('sign-ins restored');

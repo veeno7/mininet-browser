@@ -62,6 +62,7 @@ function install(TOOLS, x) {
   }
   function describeChannel(c) {
     if (c.kind === 'desktop' && c.home.app === 'claude-code') return `by resuming your Claude Code session ${c.home.id || ''} in the background (no window needed)`;
+    if (c.kind === 'desktop' && c.home.app === 'gemini') return `by writing the wake-up into your Gemini chat "${c.home.title || c.home.id}" in the Gemini app on this computer (never a website or a new chat). Gemini cannot be told to open a chat from outside, so the owner should leave this chat open in the app — if another chat is showing, MiniNet waits and sends it as soon as this one is open again`;
     return c.kind === 'desktop' ? `by opening your conversation "${c.home.title || c.home.id}" in the ${desk.LABEL[c.home.app]} app on this computer and writing the wake-up there (never a website or a new conversation)${c.home.app === 'codex' ? '; when the screen is locked or the owner is away, Codex resumes that same thread in the background instead' : c.home.app === 'claude' ? '; in away mode MiniNet keeps the screen on so this chat can always be written to' : ''}`
       : c.kind === 'helper' ? 'by starting you again as a MiniNet helper with the same brain' : c.kind === 'orbit' ? 'by writing in the Orbit chat'
       : 'MiniNet cannot reach you by itself: it keeps the wake-up in wake_list and tells the owner';
@@ -167,7 +168,7 @@ function install(TOOLS, x) {
       if (h.fromSession) { homes[norm(w.by)] = h; for (const m of missions()) if (m.client === w.by && m.home && m.home.id === h.fromSession) Object.assign(m.home, { id: h.id, path: h.path, link: h.link, title: h.title }); save(); }
       const where = `${desk.LABEL[h.app]} conversation "${r.title || h.title || h.id}"`;
       watchAnswer(w, r);
-      return r.already ? `the wake-up was already in the ${where} (sent before MiniNet restarted)` : `opened the ${where} in the app and sent the wake-up there`;
+      return r.already ? `the wake-up was already in the ${where} (sent before MiniNet restarted)` : h.app === 'gemini' ? `wrote the wake-up into the ${where} in the Gemini app and sent it` : `opened the ${where} in the app and sent the wake-up there`;
     }
     if (c.kind === 'orbit') { await orbitWake(msg); return 'wrote in the Orbit chat'; }
     if (c.kind === 'helper') {

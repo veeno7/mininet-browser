@@ -1,8 +1,8 @@
 {
   "name": "mininet-browser",
   "productName": "MiniNet Browser",
-  "version": "1.28.0",
-  "description": "MiniNet Browser — the browser any AI can use as its eyes and hands.",
+  "version": "1.30.5",
+  "description": "MiniNet Browser â€” the browser any AI can use as its eyes and hands.",
   "main": "main.js",
   "author": "Seyi",
   "license": "MIT",
